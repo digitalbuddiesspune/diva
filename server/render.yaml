@@ -1,0 +1,52 @@
+specVersion: 1
+services:
+  - type: web
+    name: indian-diva-game-web
+    env: node
+    rootDirectory: server
+    autoDeploy: true
+    plan: free
+    buildCommand: |
+      apt-get update
+      apt-get install -y ffmpeg
+      npm ci --omit=dev || npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Bind to all interfaces for mediasoup/WebRTC transports
+      - key: STREAM_BIND_IP
+        value: 0.0.0.0
+      # Optional: set to your public IP or leave empty. On Render,
+      # you may need a static IP or TURN for WebRTC across NATs.
+      - key: STREAM_ANNOUNCED_IP
+        value: ""
+      # MongoDB connection string (set via Render dashboard/secret)
+      - key: MONGODB_URI
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: REDIS_KEY_PREFIX
+        value: indian-diva
+      - key: CURRENT_GAME
+        value: Indian Diva
+  - type: worker
+    name: indian-diva-game-worker
+    env: node
+    rootDirectory: server
+    autoDeploy: true
+    plan: free
+    buildCommand: |
+      npm ci --omit=dev || npm install
+    startCommand: npm run start:worker
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CURRENT_GAME
+        value: Indian Diva
+      - key: MONGODB_URI
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: REDIS_KEY_PREFIX
+        value: indian-diva

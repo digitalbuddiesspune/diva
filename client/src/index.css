@@ -1,0 +1,49 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Optional: nicer focus ring */
+@layer utilities {
+  .focus-ring {
+    @apply focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-blue-500;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    /* IE and old Edge */
+    scrollbar-width: none;
+    /* Firefox */
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+    /* Chrome, Safari, Opera */
+  }
+
+  .dragging {
+    cursor: grabbing !important;
+  }
+}
+
+/* Full-viewport blurred background bound to any element with .app-bg */
+.app-bg::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: url("/assets/bg.png") left top / cover no-repeat;
+  filter: blur(10px);
+  transform: scale(1.05);
+  /* hide blur edges */
+  pointer-events: none;
+}
+
+.app-bg::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: rgba(0, 0, 0, 0.4);
+  /* readability overlay */
+  pointer-events: none;
+}

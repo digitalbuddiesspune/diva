@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Iframe Launch Tester</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; padding: 24px; }
+      .wrap { max-width: 960px; margin: 0 auto; }
+      h1 { font-size: 20px; margin: 0 0 16px; }
+      .card { border: 1px solid #ccc; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+      label { display: block; margin: 8px 0 4px; font-size: 13px; opacity: .9; }
+      input { width: 100%; padding: 10px; border: 1px solid #aaa; border-radius: 6px; font-size: 14px; }
+      .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      button { padding: 10px 14px; border: 0; border-radius: 6px; background: #3366ff; color: #fff; font-weight: 600; cursor: pointer; }
+      button:disabled { opacity: .6; cursor: not-allowed; }
+      .actions { margin-top: 12px; display: flex; gap: 8px; align-items: center; }
+      .muted { font-size: 12px; opacity: .8; }
+      .error { color: #c62828; font-size: 13px; white-space: pre-wrap; }
+      .ok { color: #2e7d32; font-size: 13px; }
+      iframe { width: 100%; height: 70vh; border: 1px solid #ccc; border-radius: 8px; background: #000; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Iframe Launch Tester</h1>
+      <div class="card">
+        <div class="row">
+          <div>
+            <label for="serverUrl">Server URL (with port)</label>
+            <input id="serverUrl" placeholder="http://localhost:8000" value="http://localhost:8000" />
+          </div>
+          <div>
+            <label for="secret">x-secret-key</label>
+            <input id="secret" placeholder="LAUNCH_SECRET" value="changeme" />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label for="userId">User ID</label>
+            <input id="userId" placeholder="USER123" value="USER123" />
+          </div>
+          <div>
+            <label for="directBase">Direct client base (optional)</label>
+            <input id="directBase" placeholder="http://localhost:5173" value="http://localhost:5173" />
+          </div>
+        </div>
+        <div class="actions">
+          <button id="btnLaunch">Fetch launch URL + Load iframe</button>
+          <a id="openNew" href="#" target="_blank" rel="noopener">Open launch URL in new tab</a>
+          <span id="status" class="muted"></span>
+        </div>
+        <div class="muted" style="margin-top:6px">Note: This calls <span class="mono">GET /auth/launch/:userId</span> with header <span class="mono">x-secret-key</span>.</div>
+        <div id="err" class="error"></div>
+        <div id="ok" class="ok mono"></div>
+      </div>
+
+      <div class="card">
+        <div class="muted" style="margin-bottom:8px">Iframe preview</div>
+        <iframe id="frame" src="about:blank" allow="autoplay; fullscreen; encrypted-media"></iframe>
+        <div class="actions" style="justify-content: space-between; margin-top: 8px">
+          <div class="muted">Fallback direct URL (bypass auth): <span id="directUrl" class="mono"></span></div>
+          <button id="btnDirect">Load direct URL</button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const els = {
+        serverUrl: document.getElementById('serverUrl'),
+        secret: document.getElementById('secret'),
+        userId: document.getElementById('userId'),
+        directBase: document.getElementById('directBase'),
+        btnLaunch: document.getElementById('btnLaunch'),
+        btnDirect: document.getElementById('btnDirect'),
+        frame: document.getElementById('frame'),
+        openNew: document.getElementById('openNew'),
+        status: document.getElementById('status'),
+        err: document.getElementById('err'),
+        ok: document.getElementById('ok'),
+        directUrl: document.getElementById('directUrl'),
+      };
+
+      // Restore last used values
+      try {
+        const saved = JSON.parse(localStorage.getItem('iframe_tester') || '{}');
+        for (const k of ['serverUrl', 'secret', 'userId', 'directBase']) {
+          if (saved[k]) els[k].value = saved[k];
+        }
+      } catch {}
+
+      function save() {
+        const data = {
+          serverUrl: els.serverUrl.value.trim(),
+          secret: els.secret.value.trim(),
+          userId: els.userId.value.trim(),
+          directBase: els.directBase.value.trim(),
+        };
+        localStorage.setItem('iframe_tester', JSON.stringify(data));
+        return data;
+      }
+
+      function buildDirectUrl() {
+        const base = (els.directBase.value || '').replace(/\/+$/, '');
+        const uid = encodeURIComponent(els.userId.value || '');
+        return base ? `${base}/?uid=${uid}` : '';
+      }
+
+      function setDirectLink() {
+        const url = buildDirectUrl();
+        els.directUrl.textContent = url || '(set client base to enable)';
+      }
+      setDirectLink();
+      els.directBase.addEventListener('input', setDirectLink);
+      els.userId.addEventListener('input', setDirectLink);
+
+      async function doLaunch() {
+        els.err.textContent = '';
+        els.ok.textContent = '';
+        const { serverUrl, secret, userId } = save();
+        if (!serverUrl) { els.err.textContent = 'Enter server URL'; return; }
+        if (!userId) { els.err.textContent = 'Enter userId'; return; }
+
+        const base = serverUrl.replace(/\/+$/, '');
+        const endpoint = `${base}/auth/launch/${encodeURIComponent(userId)}`;
+        els.status.textContent = 'Requesting launch URL…';
+        els.btnLaunch.disabled = true;
+        try {
+          const resp = await fetch(endpoint, { headers: { 'x-secret-key': secret } });
+          const text = await resp.text();
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}: ${text}`);
+          }
+          let data;
+          try { data = JSON.parse(text); } catch { throw new Error('Invalid JSON: ' + text); }
+          if (!data || !data.url) throw new Error('Missing url in response');
+          els.ok.textContent = `Launch URL: ${data.url}`;
+          els.openNew.href = data.url;
+          els.frame.src = data.url;
+          els.status.textContent = 'Loaded in iframe';
+        } catch (e) {
+          els.err.textContent = String(e.message || e);
+          els.status.textContent = 'Failed';
+        } finally {
+          els.btnLaunch.disabled = false;
+        }
+      }
+
+      els.btnLaunch.addEventListener('click', doLaunch);
+      els.btnDirect.addEventListener('click', () => {
+        const url = buildDirectUrl();
+        if (url) els.frame.src = url;
+      });
+    </script>
+  </body>
+  </html>
+

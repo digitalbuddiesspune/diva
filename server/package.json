@@ -1,0 +1,26 @@
+{
+  "name": "color-rtp-game",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node ./src/server.js",
+    "start:worker": "node ./src/worker.js",
+    "dev": "nodemon ./src/server.js",
+    "seed": "node ./src/scripts/seedConfig.js",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@mongodb-js/zstd": "^2.0.1",
+    "compression": "^1.8.1",
+    "cors": "^2.8.5",
+    "dotenv": "^17.2.2",
+    "express": "^4.19.2",
+    "mediasoup": "^3.19.1",
+    "mongoose": "^8.6.3",
+    "redis": "^4.7.1",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1",
+    "uuid": "^11.1.0"
+  }
+}
