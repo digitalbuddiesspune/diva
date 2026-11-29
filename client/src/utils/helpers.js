@@ -16,6 +16,30 @@ export function toServerBet(type, stake, selection = null) {
 
 export const capitalize = (str) => str.charAt(0).toUpperCase() + str.slice(1);
 
+const CURRENCY_SYMBOLS = {
+  INR: "₹",
+  USD: "$",
+  EUR: "€",
+  GBP: "£",
+  BDT: "৳",
+  NPR: "₨",
+  PKR: "₨",
+};
+
+export const getCurrencySymbol = (currencyCode = "INR") => {
+  const code = String(currencyCode || "INR").trim().toUpperCase();
+  return CURRENCY_SYMBOLS[code] || `${code} `;
+};
+
+export function exitGame(closeUrl) {
+  if (!closeUrl) return window.close();
+  try {
+    (window.top || window).location.href = closeUrl;
+  } catch {
+    window.location.href = closeUrl;
+  }
+}
+
 // currency helpers
 export const currencySymbol = (cfg) => cfg?.currency?.symbol ?? "₹";
 

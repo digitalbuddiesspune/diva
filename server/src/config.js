@@ -83,6 +83,17 @@ const config = {
     process.env.CONTROL_PLANE_ENABLED,
     false
   ),
+  OPERATIONS_BASE_URL:
+    process.env.OPERATIONS_BASE_URL || "https://operations.dpbossking.com",
+  OPERATIONS_INTERNAL_KEY: String(
+    process.env.OPERATIONS_INTERNAL_KEY || ""
+  ).trim(),
+  OPERATIONS_TIMEOUT_MS: parseNumber(process.env.OPERATIONS_TIMEOUT_MS, 8000),
+  OPERATIONS_RETRY_ATTEMPTS: Math.max(
+    1,
+    parseNumber(process.env.OPERATIONS_RETRY_ATTEMPTS, 3)
+  ),
+  OPERATIONS_DEFAULT_GID: parseNumber(process.env.OPERATIONS_DEFAULT_GID, 0),
   ALLOW_LOCAL_DEV_SESSION: parseBoolean(
     process.env.ALLOW_LOCAL_DEV_SESSION,
     false

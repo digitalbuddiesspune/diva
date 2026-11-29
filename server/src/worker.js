@@ -23,6 +23,7 @@ import {
   attachRuntime,
   getCurrentRound,
   newRound,
+  refundPendingBets,
   startRoundLoop,
   stopRoundLoop,
   cleanupRoundTimers,
@@ -141,6 +142,7 @@ const boot = async () => {
     stopRenewal();
     cleanupRoundTimers();
     stopRoundLoop();
+    await refundPendingBets("worker_shutdown").catch(() => {});
     await lock.release().catch(() => {});
     healthServer.close(() => {});
     await Promise.all([

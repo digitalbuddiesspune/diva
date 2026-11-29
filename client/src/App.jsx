@@ -5,7 +5,7 @@ import VideoSection from "./components/VideoSection";
 import BettingPanel from "./components/BettingPanel";
 import StatsOverlay from "./components/StatsOverlay";
 
-import { toServerBet } from "./utils/helpers";
+import { exitGame, toServerBet } from "./utils/helpers";
 import { useToast } from "./components/ToastProvider";
 
 const API = import.meta.env.VITE_API || "http://localhost:8000";
@@ -15,25 +15,62 @@ const PLAY_TOKEN_STORAGE_PREFIX = "color-rtp:play-token:";
 const getLaunchParams = () => {
   try {
     const params = new URLSearchParams(window.location.search);
-    const sessionToken = String(params.get("sessionToken") || "").trim();
+    const token = String(params.get("token") || "").trim();
+    const partnerCode = String(params.get("partner_code") || "")
+      .trim()
+      .toUpperCase();
+    const gid = String(params.get("gid") || "").trim();
+    const gameCode = String(params.get("game_code") || "").trim();
+    const username = String(params.get("username") || "").trim();
     const userId = String(
-      params.get("userId") || params.get("uid") || ""
+      params.get("user_id") || params.get("userId") || params.get("uid") || ""
     ).trim();
-    const storageKey = sessionToken
-      ? `${PLAY_TOKEN_STORAGE_PREFIX}${sessionToken}`
-      : `${PLAY_TOKEN_STORAGE_PREFIX}local`;
+    const currency = String(params.get("currency") || "INR")
+      .trim()
+      .toUpperCase();
+    const lang = String(params.get("lang") || "en")
+      .trim()
+      .toLowerCase();
+    const extsess = String(params.get("extsess") || "").trim();
+    const closeUrl = String(params.get("close_url") || "").trim();
+    const sessionToken = String(params.get("sessionToken") || "").trim();
+
+    const storageKey =
+      token && partnerCode
+        ? `${PLAY_TOKEN_STORAGE_PREFIX}op:${partnerCode}:${token}`
+        : sessionToken
+          ? `${PLAY_TOKEN_STORAGE_PREFIX}${sessionToken}`
+          : `${PLAY_TOKEN_STORAGE_PREFIX}local`;
     const resumePlayToken =
       window.sessionStorage.getItem(storageKey) || "";
     return {
-      sessionToken,
+      token,
+      partnerCode,
+      gid,
+      gameCode,
+      username,
       userId,
+      currency,
+      lang,
+      extsess,
+      closeUrl,
+      sessionToken,
       storageKey,
       resumePlayToken: String(resumePlayToken || "").trim(),
     };
   } catch {
     return {
-      sessionToken: "",
+      token: "",
+      partnerCode: "",
+      gid: "",
+      gameCode: "",
+      username: "",
       userId: "",
+      currency: "INR",
+      lang: "en",
+      extsess: "",
+      closeUrl: "",
+      sessionToken: "",
       storageKey: `${PLAY_TOKEN_STORAGE_PREFIX}local`,
       resumePlayToken: "",
     };
@@ -46,12 +83,15 @@ export default function App() {
   const [authState, setAuthState] = useState({
     loading: true,
     error: "",
+    sessionExpired: false,
   });
   const [playToken, setPlayToken] = useState(() => getLaunchParams().resumePlayToken);
   const [launchSessionToken] = useState(() => getLaunchParams().sessionToken);
-  const [username, setUsername] = useState("");
-  const [externalUserId, setExternalUserId] = useState("");
-  const [currency, setCurrency] = useState("INR");
+  const [username, setUsername] = useState(() => getLaunchParams().username);
+  const [externalUserId, setExternalUserId] = useState(() => getLaunchParams().userId);
+  const [currency, setCurrency] = useState(() => getLaunchParams().currency || "INR");
+  const [lang, setLang] = useState(() => getLaunchParams().lang || "en");
+  const [closeUrl, setCloseUrl] = useState(() => getLaunchParams().closeUrl || "");
   const [wallet, setWallet] = useState(0);
   const [round, setRound] = useState(null);
   const [headlineOutcome, setHeadlineOutcome] = useState(null);
@@ -99,11 +139,18 @@ export default function App() {
     });
     const data = await response.json();
     if (!response.ok) {
-      throw new Error(data.error || "Unable to load user.");
+      if (data.closeUrl) setCloseUrl(data.closeUrl);
+      const err = new Error(data.error || "Unable to load user.");
+      err.sessionExpired = !!data.sessionExpired || response.status === 401;
+      throw err;
     }
     setUsername(data.username || "");
     setExternalUserId(data.externalUserId || "");
     setCurrency(data.currency || "INR");
+    if (data.lang || data.locale) setLang(data.lang || data.locale);
+    if (data.closeUrl || data.returnUrl) {
+      setCloseUrl(data.closeUrl || data.returnUrl);
+    }
     setWallet(Number(data.walletBalance || 0));
     return data;
   };
@@ -111,6 +158,25 @@ export default function App() {
   const bootstrapManagedSession = async () => {
     const launchParams = getLaunchParams();
     const resumeToken = playToken || launchParams.resumePlayToken;
+    const launchPayload =
+      launchParams.token && launchParams.partnerCode
+        ? {
+            token: launchParams.token,
+            partnerCode: launchParams.partnerCode,
+            gid: launchParams.gid,
+            gameCode: launchParams.gameCode,
+            username: launchParams.username,
+            userId: launchParams.userId,
+            currency: launchParams.currency,
+            lang: launchParams.lang,
+            extsess: launchParams.extsess,
+            closeUrl: launchParams.closeUrl,
+          }
+        : {
+            ...(launchSessionToken ? { sessionToken: launchSessionToken } : {}),
+            ...(launchParams.userId ? { userId: launchParams.userId } : {}),
+          };
+
     const requestBootstrap = async (payload) => {
       const response = await fetch(`${API}/session/bootstrap`, {
         method: "POST",
@@ -122,25 +188,20 @@ export default function App() {
     };
 
     let result = await requestBootstrap(
-      resumeToken
-        ? { playToken: resumeToken }
-        : {
-            ...(launchSessionToken ? { sessionToken: launchSessionToken } : {}),
-            ...(launchParams.userId ? { userId: launchParams.userId } : {}),
-          }
+      resumeToken ? { playToken: resumeToken } : launchPayload
     );
 
-    if (result.response.status === 401 && resumeToken) {
+    if (result.response.status === 401 && resumeToken && !result.data?.sessionExpired) {
       window.sessionStorage.removeItem(launchParams.storageKey);
-      result = await requestBootstrap({
-        ...(launchSessionToken ? { sessionToken: launchSessionToken } : {}),
-        ...(launchParams.userId ? { userId: launchParams.userId } : {}),
-      });
+      result = await requestBootstrap(launchPayload);
     }
 
     const { response, data } = result;
     if (!response.ok) {
-      throw new Error(data.error || "Unable to bootstrap session.");
+      if (data.closeUrl) setCloseUrl(data.closeUrl);
+      const err = new Error(data.error || "Unable to bootstrap session.");
+      err.sessionExpired = !!data.sessionExpired;
+      throw err;
     }
 
     if (data.playToken) {
@@ -151,7 +212,15 @@ export default function App() {
     setUsername(data.username || "");
     setExternalUserId(data.externalUserId || "");
     setCurrency(data.currency || "INR");
-    return data.playToken;
+    if (data.lang || data.locale) setLang(data.lang || data.locale);
+    if (data.closeUrl || data.returnUrl) {
+      setCloseUrl(data.closeUrl || data.returnUrl);
+    }
+    const hasBalance = typeof data.walletBalance === "number";
+    if (hasBalance) {
+      setWallet(Number(data.walletBalance));
+    }
+    return { playToken: data.playToken, hasBalance };
   };
 
   const fetchBalanceFromServer = async () => {
@@ -163,18 +232,21 @@ export default function App() {
     let active = true;
     (async () => {
       try {
-        setAuthState({ loading: true, error: "" });
-        const nextPlayToken = await bootstrapManagedSession();
+        setAuthState({ loading: true, error: "", sessionExpired: false });
+        const boot = await bootstrapManagedSession();
         if (!active) return;
-        await loadUser(nextPlayToken || playToken);
+        if (!boot?.hasBalance) {
+          await loadUser(boot?.playToken || playToken);
+        }
         if (!active) return;
-        setAuthState({ loading: false, error: "" });
+        setAuthState({ loading: false, error: "", sessionExpired: false });
       } catch (error) {
         if (!active) return;
         console.error("[client] bootstrap failed", error);
         setAuthState({
           loading: false,
           error: error?.message || "Unable to start managed session.",
+          sessionExpired: !!error?.sessionExpired,
         });
       }
     })();
@@ -222,25 +294,48 @@ export default function App() {
       setHasPlacedThisRound(false);
       setPlacedTotalThisRound(0);
       setAcceptedBets([]);
+      if (typeof msg?.balance === "number") {
+        setWallet(Number(msg.balance));
+        return;
+      }
       try {
         const serverBal = await fetchBalanceFromServer();
         if (typeof serverBal === "number") {
           setWallet(serverBal);
-          return;
         }
       } catch (e) {
         console.error("[client] failed to sync balance after settlement:", e);
+        if (e?.sessionExpired) {
+          setAuthState({
+            loading: false,
+            error: e.message || "Session expired.",
+            sessionExpired: true,
+          });
+        }
       }
-
-      const payout = Number(msg?.totals?.payout || 0);
-      if (payout > 0) {
-        setWallet((w) => +(w + payout).toFixed(2));
+    });
+    s.on("round_refunded", async (msg) => {
+      setPlacements([]);
+      setHasPlacedThisRound(false);
+      setPlacedTotalThisRound(0);
+      setAcceptedBets([]);
+      if (typeof msg?.balance === "number") {
+        setWallet(Number(msg.balance));
+      } else {
+        try {
+          const serverBal = await fetchBalanceFromServer();
+          if (typeof serverBal === "number") {
+            setWallet(serverBal);
+          }
+        } catch {}
       }
+      showNotification("Round aborted — wager refunded");
     });
     s.on("session_error", (payload) => {
       setAuthState({
         loading: false,
         error: payload?.error || "Invalid play session.",
+        sessionExpired: true,
       });
     });
 
@@ -372,6 +467,7 @@ export default function App() {
     const total = bets.reduce((s, b) => s + Number(b.stake || 0), 0);
 
     if (total > wallet) {
+      setHasPlacedThisRound(false);
       toast.error("Insufficient wallet balance");
       return;
     }
@@ -381,15 +477,18 @@ export default function App() {
         setPlacedTotalThisRound(total);
         setHasPlacedThisRound(true);
         setAcceptedBets(bets);
-        setWallet((w) => +(w - total).toFixed(2));
 
-        try {
-          const serverBal = await fetchBalanceFromServer();
-          if (typeof serverBal === "number") {
-            setWallet(serverBal);
+        if (typeof ack.balance === "number") {
+          setWallet(Number(ack.balance));
+        } else {
+          try {
+            const serverBal = await fetchBalanceFromServer();
+            if (typeof serverBal === "number") {
+              setWallet(serverBal);
+            }
+          } catch (e) {
+            console.error("[client] failed to sync balance after placing bets:", e);
           }
-        } catch (e) {
-          console.error("[client] failed to sync balance after placing bets:", e);
         }
 
         if (betPlacedTimerRef.current) {
@@ -402,6 +501,18 @@ export default function App() {
           betPlacedTimerRef.current = null;
         }, 2000);
       } else {
+        setHasPlacedThisRound(false);
+        if (typeof ack?.balance === "number") {
+          setWallet(Number(ack.balance));
+        }
+        if (ack?.sessionExpired) {
+          setAuthState({
+            loading: false,
+            error: ack.error || "Your session has expired. Please return to the lobby.",
+            sessionExpired: true,
+          });
+          return;
+        }
         toast.error(ack?.error || "Bet failed");
       }
     });
@@ -419,17 +530,27 @@ export default function App() {
     return (
       <div className="min-h-[100vh] grid place-items-center bg-black text-white px-6 text-center">
         <div>
-          <h1 className="text-2xl font-semibold">Unable to start game session</h1>
+          <h1 className="text-2xl font-semibold">
+            {authState.sessionExpired ? "Session Expired" : "Unable to start game session"}
+          </h1>
           <p className="mt-3 text-white/70">
             {authState.error || "Something went wrong while bootstrapping the session."}
           </p>
+          {(closeUrl || authState.sessionExpired) && (
+            <button
+              onClick={() => exitGame(closeUrl)}
+              className="mt-5 px-5 py-2.5 rounded-lg bg-white text-black font-semibold hover:bg-white/90 transition"
+            >
+              Return to Lobby
+            </button>
+          )}
         </div>
       </div>
     );
   }
 
   return (
-    <div className="relative text-white min-h-[100vh] app-bg">
+    <div className="relative text-white min-h-[100vh] app-bg" lang={lang}>
       {notification && (
         <div className="fixed top-5 left-1/2 transform -translate-x-1/2 bg-red-600 text-white px-4 py-2 rounded shadow-lg z-50">
           {notification}
@@ -454,6 +575,7 @@ export default function App() {
         currency={currency}
         username={username}
         externalUserId={externalUserId}
+        closeUrl={closeUrl}
       />
 
       <BettingPanel

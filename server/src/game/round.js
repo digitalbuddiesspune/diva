@@ -247,35 +247,94 @@ export async function lockRound() {
   await emitAuthoritative("round_state", publicRoundState());
 }
 
+export async function refundPendingBets(reason = "round_aborted") {
+  if (!currentRound || currentRound.phase === PHASE.SETTLED || pendingBets.size === 0) {
+    return { refundedCount: 0 };
+  }
+  const walletClient = getWalletClient();
+  const roundId = currentRound.id;
+  const entries = Array.from(pendingBets.entries());
+  pendingBets = new Map();
+  let refundedCount = 0;
+
+  for (const [playToken, bets] of entries) {
+    let latestBalance = null;
+    for (const bet of bets) {
+      if (!walletClient?.isEnabled(bet.walletAdapter)) continue;
+      const refundTranId = `${bet.transactionId}-refund`;
+      try {
+        const res = await walletClient.refund(
+          {
+            userId: bet.externalUserId,
+            transactionId: refundTranId,
+            amount: bet.stake,
+            roundId,
+          },
+          bet.walletAdapter
+        );
+        if (res?.ok) {
+          refundedCount += 1;
+          if (typeof res.balance === "number") {
+            latestBalance = res.balance;
+            setBalance(bet.externalUserId, res.balance);
+          }
+        } else {
+          console.error("[round] refund failed", refundTranId, res?.error);
+        }
+      } catch (err) {
+        console.error("[round] refund error", refundTranId, err?.message || err);
+      }
+    }
+
+    await emitAuthoritative(
+      "round_refunded",
+      {
+        roundId,
+        reason,
+        ...(typeof latestBalance === "number" ? { balance: latestBalance } : {}),
+      },
+      { room: buildPlayerRoom(playToken) }
+    );
+  }
+
+  return { refundedCount };
+}
+
 async function revealRound() {
   if (!currentRound || currentRound.phase === PHASE.SETTLED) return;
   if (currentRound.phase === PHASE.OPEN) {
     await lockRound();
   }
 
-  const { top, bottom, number } = computeOutcome();
-  const revealDurationMs = getResultVideoDurationMs(top, bottom);
-  currentRound.phase = PHASE.SETTLED;
-  currentRound.revealStartAt = Date.now();
-  currentRound.revealDuration = revealDurationMs;
-  currentRound.outcome = { top, bottom, number };
+  try {
+    const { top, bottom, number } = computeOutcome();
+    const revealDurationMs = getResultVideoDurationMs(top, bottom);
+    currentRound.phase = PHASE.SETTLED;
+    currentRound.revealStartAt = Date.now();
+    currentRound.revealDuration = revealDurationMs;
+    currentRound.outcome = { top, bottom, number };
 
-  await emitAuthoritative("reveal_start", {
-    roundId: currentRound.id,
-    outcome: currentRound.outcome,
-    serverTime: currentRound.revealStartAt,
-    duration: revealDurationMs,
-  });
+    await emitAuthoritative("reveal_start", {
+      roundId: currentRound.id,
+      outcome: currentRound.outcome,
+      serverTime: currentRound.revealStartAt,
+      duration: revealDurationMs,
+    });
 
-  settleRoundWithOutcome(top, bottom, number).catch((error) =>
-    console.error("[round] settlement failed", error?.message || error)
-  );
-
-  nextRoundTimer = setTimeout(() => {
-    newRound().catch((error) =>
-      console.error("[round] next round failed", error?.message || error)
+    settleRoundWithOutcome(top, bottom, number).catch((error) =>
+      console.error("[round] settlement failed", error?.message || error)
     );
-  }, revealDurationMs);
+
+    nextRoundTimer = setTimeout(() => {
+      newRound().catch((error) =>
+        console.error("[round] next round failed", error?.message || error)
+      );
+    }, revealDurationMs);
+  } catch (error) {
+    console.error("[round] reveal aborted, refunding pending bets:", error?.message || error);
+    await refundPendingBets("reveal_failed").catch(() => {});
+    throw error;
+  }
 }
 
 export async function settleRoundWithOutcome(top, bottom, number) {
@@ -305,12 +364,18 @@ export async function settleRoundWithOutcome(top, bottom, number) {
     }
   }
 
+  const authoritativeBalancesByUser = new Map();
   for (const group of walletSettlementGroups.values()) {
     if (!walletClient?.isEnabled(group.walletAdapter)) continue;
     const settlementResult = await walletClient.settlement(
       { roundId: currentRound.id, settlements: group.settlements },
       group.walletAdapter
     );
+    if (settlementResult?.balancesByUser instanceof Map) {
+      for (const [uid, bal] of settlementResult.balancesByUser.entries()) {
+        authoritativeBalancesByUser.set(uid, bal);
+      }
+    }
     if (!settlementResult.ok) {
       console.error(
         "[round:settleRoundWithOutcome] managed settlement failed:",
@@ -373,13 +438,17 @@ export async function settleRoundWithOutcome(top, bottom, number) {
     }
 
     const uid = bets[0]?.externalUserId || playToken;
+    let authoritativeBalance = authoritativeBalancesByUser.has(uid)
+      ? authoritativeBalancesByUser.get(uid)
+      : null;
     try {
-      const balanceResp = await walletClient?.getBalance(
-        uid,
-        bets[0]?.walletAdapter || null
-      );
+      const balanceResp =
+        authoritativeBalance !== null
+          ? { ok: true, balance: authoritativeBalance }
+          : await walletClient?.getBalance(uid, bets[0]?.walletAdapter || null);
       if (balanceResp?.ok) {
-        const balance = Number(balanceResp.balance || getBalance(uid));
+        const balance = Number(balanceResp.balance ?? getBalance(uid));
+        authoritativeBalance = balance;
         setBalance(uid, balance);
         const settlementCreditTransactions = bets
           .filter((bet) => Number(resolveBet(bet, top, bottom).payout || 0) > 0)
@@ -426,6 +495,9 @@ export async function settleRoundWithOutcome(top, bottom, number) {
         roundId: currentRound.id,
         outcome: { top, bottom, number },
         results,
+        ...(typeof authoritativeBalance === "number"
+          ? { balance: authoritativeBalance }
+          : {}),
         totals: {
           stake: +totalStake.toFixed(2),
           payout: +totalPayout.toFixed(2),
@@ -633,6 +705,7 @@ export async function addBets(
     }
 
     const accepted = [];
+    let latestBalance = null;
     for (const bet of normalized) {
       const response = await getWalletClient().placeBet(
         {
@@ -647,20 +720,36 @@ export async function addBets(
       );
 
       if (!response?.ok) {
+        for (const prevBet of accepted) {
+          const refundRes = await getWalletClient()
+            .refund(
+              {
+                userId: prevBet.externalUserId,
+                transactionId: `${prevBet.transactionId}-refund`,
+                amount: prevBet.stake,
+                roundId,
+              },
+              prevBet.walletAdapter
+            )
+            .catch(() => null);
+          if (typeof refundRes?.balance === "number") {
+            latestBalance = refundRes.balance;
+            setBalance(prevBet.externalUserId, refundRes.balance);
+          }
+        }
         return {
           ok: false,
           error: response?.error || "Managed wallet placeBet failed.",
-          accepted: accepted.length,
-          transactions: accepted.map((item) => ({
-            transactionId: item.transactionId,
-            type: item.type,
-            selection: item.selection,
-            stake: item.stake,
-          })),
+          code: response?.code || null,
+          sessionExpired: !!response?.sessionExpired,
+          ...(typeof latestBalance === "number" ? { balance: latestBalance } : {}),
+          accepted: 0,
+          transactions: [],
         };
       }
 
       if (typeof response.balance === "number") {
+        latestBalance = response.balance;
         setBalance(bet.externalUserId, response.balance);
       }
 
@@ -737,6 +826,7 @@ export async function addBets(
     return {
       ok: true,
       accepted: accepted.length,
+      ...(typeof latestBalance === "number" ? { balance: latestBalance } : {}),
       transactions: accepted.map((item) => ({
         transactionId: item.transactionId,
         type: item.type,
@@ -806,6 +896,9 @@ export async function applyRemoteGameEvent({ event, payload, room = null }) {
       break;
     case "settlement":
       emitLocal("settlement", payload, { room });
+      break;
+    case "round_refunded":
+      emitLocal("round_refunded", payload, { room });
       break;
     default:
       break;

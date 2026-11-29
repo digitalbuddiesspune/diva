@@ -118,6 +118,107 @@ export function createPlaySessionStore({ PlaySession } = {}) {
       return cacheSession(session, launchHash);
     },
 
+    async createOperationsSession({
+      token,
+      partnerCode,
+      gid,
+      gameCode,
+      username,
+      userId,
+      currency,
+      lang,
+      extsess,
+      closeUrl,
+    } = {}) {
+      const normalizedToken = String(token || "").trim();
+      const normalizedPartner = String(partnerCode || "").trim().toUpperCase();
+      if (!normalizedToken || !normalizedPartner) {
+        throw new Error("token and partner_code are required.");
+      }
+
+      const launchHash = hashValue(`operations:${normalizedPartner}:${normalizedToken}`);
+      const existingPlayToken = playTokenByLaunchHash.get(launchHash);
+      if (existingPlayToken) {
+        const existing = sessionsByPlayToken.get(existingPlayToken);
+        if (existing) return existing;
+      }
+
+      if (PlaySession) {
+        const existingRecord = await PlaySession.findOne({
+          launchSessionTokenHash: launchHash,
+        }).lean();
+        if (existingRecord) {
+          return cacheSession(materializeSession(existingRecord), launchHash);
+        }
+      }
+
+      const numericGid = Number(gid);
+      const resolvedGid =
+        Number.isFinite(numericGid) && numericGid > 0
+          ? numericGid
+          : String(gid || "").trim() || null;
+      const safeUserId = String(userId || "").trim() || null;
+      const displayName =
+        String(username || safeUserId || "Player").trim() || "Player";
+      const safeGameCode = String(gameCode || "").trim() || null;
+      const safeExtsess = String(extsess || "").trim() || null;
+
+      const session = {
+        playToken: `cgs_op_${randomToken(24)}`,
+        mode: "operations",
+        username: displayName,
+        externalUserId: safeUserId || normalizedToken,
+        currency:
+          String(currency || "")
+            .trim()
+            .toUpperCase() || null,
+        locale: String(lang || "en").trim().toLowerCase() || "en",
+        returnUrl: String(closeUrl || "").trim(),
+        tenant: { slug: normalizedPartner, name: normalizedPartner },
+        game: safeGameCode
+          ? { id: resolvedGid, code: safeGameCode }
+          : resolvedGid != null
+            ? { id: resolvedGid }
+            : null,
+        integration: null,
+        integrationId: null,
+        walletAdapter: {
+          type: "operations",
+          enabled: true,
+          token: normalizedToken,
+          partnerCode: normalizedPartner,
+          gid: resolvedGid,
+          gameCode: safeGameCode,
+          userId: safeUserId,
+          extsess: safeExtsess,
+        },
+        launchSessionId: safeExtsess,
+        createdAt: new Date(),
+      };
+
+      if (PlaySession) {
+        try {
+          await PlaySession.create({
+            ...session,
+            launchSessionTokenHash: launchHash,
+          });
+        } catch (error) {
+          if (!isDuplicateKeyError(error)) {
+            throw error;
+          }
+          const existingRecord = await PlaySession.findOne({
+            launchSessionTokenHash: launchHash,
+          }).lean();
+          if (existingRecord) {
+            return cacheSession(materializeSession(existingRecord), launchHash);
+          }
+          throw error;
+        }
+      }
+
+      return cacheSession(session, launchHash);
+    },
+
     async createLocalSession({ userId, username, currency } = {}) {
       const safeUserId = String(userId || username || "demo-player").trim() || "demo-player";
       const playToken = `cgs_local_${randomToken(24)}`;

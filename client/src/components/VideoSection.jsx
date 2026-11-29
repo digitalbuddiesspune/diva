@@ -4,8 +4,9 @@ import CountdownCircle from "./CountdownCircle";
 import GameSwitcher from "./GameSwitcher";
 import WalletPill from "./WalletPill";
 import { summarizeBetsAgainstOutcome } from "../utils/resolveBet";
+import { exitGame, getCurrencySymbol } from "../utils/helpers";
 // import { useBackgroundAudio } from "../hooks/useBackgroundAudio";
-import { Volume2, VolumeX } from "lucide-react"; // or any icon lib
+import { Home, Volume2, VolumeX } from "lucide-react"; // or any icon lib
 import { useBackgroundAudio } from "../hooks/useBackgroundAudio";
 import { useEffect, useState } from "react";
 
@@ -22,6 +23,9 @@ export default function VideoSection({
   payouts,
   wallet,
   betPlacedJustNow,
+  currency = "INR",
+  username = "",
+  closeUrl = "",
   // callbacks from parent (App) to control betting panel state
   onGameSwitcherOpen,
   onGameSwitcherClose,
@@ -97,6 +101,15 @@ export default function VideoSection({
               <VolumeX className="w-5 h-5 text-white" />
             )}
           </button>
+          {closeUrl && (
+            <button
+              onClick={() => exitGame(closeUrl)}
+              className="absolute top-[7.2rem] left-[1.2rem] p-2 rounded-full bg-black/40 hover:bg-black/60 transition"
+              title="Return to Lobby"
+            >
+              <Home className="w-5 h-5 text-white" />
+            </button>
+          )}
           {/* <button
         onClick={toggle}
         className="mt-2 p-2 rounded-full bg-black/40 hover:bg-black/60"
@@ -111,7 +124,13 @@ export default function VideoSection({
             onClose={onGameSwitcherClose}
           />
 
-          {typeof wallet === "number" && <WalletPill amount={wallet} />}
+          {typeof wallet === "number" && (
+            <WalletPill
+              amount={wallet}
+              currency={currency}
+              username={username}
+            />
+          )}
         </div>
 
         {/* Settlement Overlay OR headline win/loss preview */}
@@ -126,7 +145,7 @@ export default function VideoSection({
                 <div
                   className={`absolute top-4 left-1/2 -translate-x-1/2 px-4 py-2 rounded-lg font-bold text-sm bg-emerald-500/80 text-black`}
                 >
-                  {`You Won ₹${shown}`}
+                  {`You Won ${getCurrencySymbol(currency)}${shown}`}
                 </div>
               );
             })()

@@ -137,17 +137,21 @@ export function registerRoutes(
     }
   });
 
-  const formatBootstrapResponse = (session) => ({
+  const formatBootstrapResponse = (session, extras = {}) => ({
     playToken: session.playToken,
     mode: session.mode,
     username: session.username,
     externalUserId: session.externalUserId,
     currency: session.currency || config.DEFAULT_CURRENCY,
+    locale: session.locale || "en",
+    lang: session.locale || "en",
     tenant: session.tenant,
     game: session.game,
     integration: session.integration,
     returnUrl: session.returnUrl,
+    closeUrl: session.returnUrl,
     wallet: externalWallet.getAdapterSummary(session.walletAdapter),
+    ...extras,
   });
 
   app.post("/session/bootstrap", async (req, res) => {
@@ -157,7 +161,94 @@ export function registerRoutes(
       if (!existing) {
         return res.status(401).json({ error: "Invalid play session." });
       }
+      if (existing.mode === "operations") {
+        const walletResult = await externalWallet.getBalance(
+          existing.externalUserId,
+          existing.walletAdapter
+        );
+        if (!walletResult.ok) {
+          return res.status(walletResult.sessionExpired ? 401 : 400).json({
+            error: walletResult.error,
+            code: walletResult.code || null,
+            sessionExpired: !!walletResult.sessionExpired,
+            closeUrl: existing.returnUrl || "",
+          });
+        }
+        return res.json(
+          formatBootstrapResponse(existing, {
+            walletBalance: walletResult.balance,
+          })
+        );
+      }
       return res.json(formatBootstrapResponse(existing));
+    }
+
+    const opToken = String(req.body?.token || "").trim();
+    const partnerCode = String(
+      req.body?.partnerCode || req.body?.partner_code || ""
+    )
+      .trim()
+      .toUpperCase();
+
+    if (opToken && partnerCode) {
+      const gid = req.body?.gid ?? config.OPERATIONS_DEFAULT_GID;
+      const gameCode = req.body?.gameCode || req.body?.game_code || "";
+      const username = req.body?.username || "";
+      const userId = req.body?.userId || req.body?.user_id || "";
+      const currency = req.body?.currency || config.DEFAULT_CURRENCY;
+      const lang = req.body?.lang || "en";
+      const extsess = req.body?.extsess || "";
+      const closeUrl = req.body?.closeUrl || req.body?.close_url || "";
+
+      const opAdapter = {
+        type: "operations",
+        enabled: true,
+        token: opToken,
+        partnerCode,
+        gid,
+        gameCode: String(gameCode || "").trim() || null,
+        userId: String(userId || "").trim() || null,
+        extsess: String(extsess || "").trim() || null,
+      };
+
+      if (!externalWallet.isEnabled(opAdapter)) {
+        return res.status(400).json({
+          error: "Operations wallet integration is not configured on server.",
+          closeUrl: String(closeUrl || "").trim(),
+        });
+      }
+
+      const walletResult = await externalWallet.getBalance(
+        String(userId || opToken).trim(),
+        opAdapter
+      );
+      if (!walletResult.ok) {
+        return res.status(walletResult.sessionExpired ? 401 : 400).json({
+          error: walletResult.error,
+          code: walletResult.code || null,
+          sessionExpired: !!walletResult.sessionExpired,
+          closeUrl: String(closeUrl || "").trim(),
+        });
+      }
+
+      const playSession = await playSessionStore.createOperationsSession({
+        token: opToken,
+        partnerCode,
+        gid,
+        gameCode,
+        username,
+        userId,
+        currency,
+        lang,
+        extsess,
+        closeUrl,
+      });
+
+      return res.json(
+        formatBootstrapResponse(playSession, {
+          walletBalance: walletResult.balance,
+        })
+      );
     }
 
     const sessionToken = String(req.body?.sessionToken || "").trim();
@@ -170,7 +261,7 @@ export function registerRoutes(
         });
         return res.json(formatBootstrapResponse(localSession));
       }
-      return res.status(400).json({ error: "sessionToken is required." });
+      return res.status(400).json({ error: "sessionToken or token+partner_code is required." });
     }
 
     const cached = await playSessionStore.getByLaunchSessionToken(sessionToken);
@@ -214,7 +305,12 @@ export function registerRoutes(
       identity.playSession.walletAdapter
     );
     if (!walletResult.ok) {
-      return res.status(400).json({ error: walletResult.error });
+      return res.status(walletResult.sessionExpired ? 401 : 400).json({
+        error: walletResult.error,
+        code: walletResult.code || null,
+        sessionExpired: !!walletResult.sessionExpired,
+        closeUrl: identity.playSession.returnUrl || "",
+      });
     }
 
     return res.json({
@@ -222,11 +318,14 @@ export function registerRoutes(
       externalUserId: identity.externalUserId,
       walletBalance: walletResult.balance,
       currency: identity.playSession.currency || config.DEFAULT_CURRENCY,
+      locale: identity.playSession.locale || "en",
+      lang: identity.playSession.locale || "en",
       mode: identity.playSession.mode || "managed",
       tenant: identity.playSession.tenant,
       game: identity.playSession.game,
       integration: identity.playSession.integration,
       returnUrl: identity.playSession.returnUrl,
+      closeUrl: identity.playSession.returnUrl,
       gameServerId: config.GAME_SERVER_ID,
       currentGame,
     });

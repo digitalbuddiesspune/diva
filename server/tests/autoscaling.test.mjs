@@ -207,3 +207,138 @@ test("local session and local wallet adapter support balance, bet debit, and set
   const after = await wallet.getBalance("local-u1", session.walletAdapter);
   assert.deepEqual(after, { ok: true, balance: 550 });
 });
+
+test("operations session and wallet adapter support 2051 balance, 2052 debit/win, idempotent retry, expiry, and refund", async () => {
+  const store = createPlaySessionStore();
+  const session = await store.createOperationsSession({
+    token: "1e5e5ad8-a2b09164",
+    partnerCode: "alpha-test",
+    gid: "1001",
+    gameCode: "indian-diva",
+    username: "DivaPlayer",
+    userId: "u-42",
+    currency: "INR",
+    lang: "hi",
+    extsess: "ext-99",
+    closeUrl: "https://operator.example/lobby",
+  });
+
+  assert.equal(session.mode, "operations");
+  assert.equal(session.username, "DivaPlayer");
+  assert.equal(session.externalUserId, "u-42");
+  assert.equal(session.locale, "hi");
+  assert.equal(session.returnUrl, "https://operator.example/lobby");
+  assert.equal(session.walletAdapter.type, "operations");
+  assert.equal(session.walletAdapter.partnerCode, "ALPHA-TEST");
+  assert.equal(session.walletAdapter.gid, 1001);
+
+  const calls = [];
+  let attempt = 0;
+  const mockFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, headers: init.headers, body });
+
+    if (url.endsWith("/api/v1/wallet/balance")) {
+      return new Response(JSON.stringify({ status: true, message: 1000.5 }), {
+        status: 200,
+      });
+    }
+
+    if (body.game_type === "spin" && body.bet > 0) {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Response(
+          JSON.stringify({ status: false, message: "ERR-0020 temporary upstream" }),
+          { status: 502 }
+        );
+      }
+      return new Response(JSON.stringify({ status: true, message: 990.5 }), {
+        status: 200,
+      });
+    }
+
+    if (body.game_type === "spin" && body.win > 0) {
+      return new Response(JSON.stringify({ status: true, message: 1015.5 }), {
+        status: 200,
+      });
+    }
+
+    if (body.game_type === "refund" && body.ttype === 2) {
+      return new Response(JSON.stringify({ status: true, message: 1000.5 }), {
+        status: 200,
+      });
+    }
+
+    return new Response(
+      JSON.stringify({ status: false, message: "ERR-0011 session expired" }),
+      { status: 400 }
+    );
+  };
+
+  const wallet = createExternalWalletClient({
+    config: {
+      OPERATIONS_BASE_URL: "https://operations.dpbossking.com",
+      OPERATIONS_INTERNAL_KEY: "test-internal-key",
+      OPERATIONS_TIMEOUT_MS: 2000,
+      OPERATIONS_RETRY_ATTEMPTS: 3,
+    },
+    fetchImpl: mockFetch,
+  });
+
+  const bal = await wallet.getBalance("u-42", session.walletAdapter);
+  assert.deepEqual(bal, {
+    ok: true,
+    balance: 1000.5,
+    raw: { status: true, message: 1000.5 },
+  });
+  assert.equal(calls[0].headers["X-Internal-Key"], "test-internal-key");
+
+  const betRes = await wallet.placeBet(
+    { userId: "u-42", transactionId: "1001-rnd1-1", amount: 10, roundId: "rnd1" },
+    session.walletAdapter
+  );
+  assert.equal(betRes.ok, true);
+  assert.equal(betRes.balance, 990.5);
+  assert.equal(calls[1].body.tranid, "1001-rnd1-1");
+  assert.equal(calls[2].body.tranid, "1001-rnd1-1"); // exact same tranid on retry
+
+  const settleRes = await wallet.settlement(
+    {
+      roundId: "rnd1",
+      settlements: [
+        { userId: "u-42", transactionId: "1001-rnd1-1:credit", winningAmt: 25 },
+      ],
+    },
+    session.walletAdapter
+  );
+  assert.equal(settleRes.ok, true);
+  assert.equal(settleRes.balancesByUser.get("u-42"), 1015.5);
+
+  const refundRes = await wallet.refund(
+    {
+      userId: "u-42",
+      transactionId: "1001-rnd1-1-refund",
+      amount: 10,
+      roundId: "rnd1",
+    },
+    session.walletAdapter
+  );
+  assert.equal(refundRes.ok, true);
+  assert.equal(refundRes.balance, 1000.5);
+
+  const expiredWallet = createExternalWalletClient({
+    config: {
+      OPERATIONS_BASE_URL: "https://operations.dpbossking.com",
+      OPERATIONS_INTERNAL_KEY: "test-internal-key",
+    },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({ status: false, message: "ERR-0011 session expired" }),
+        { status: 400 }
+      ),
+  });
+  const expiredRes = await expiredWallet.getBalance("u-42", session.walletAdapter);
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.code, "ERR-0011");
+  assert.equal(expiredRes.sessionExpired, true);
+});

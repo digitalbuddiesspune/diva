@@ -129,6 +129,273 @@ const buildAuthHeaders = (authConfig) => {
   return {};
 };
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const SESSION_EXPIRED_CODES = new Set(["ERR-0011", "ERR-0012", "ERR-0013"]);
+const RETRYABLE_ERROR_CODES = new Set(["ERR-0020", "ERR-0021"]);
+
+const extractOperationsErrorCode = (data) => {
+  const explicit = String(
+    data?.code || data?.error_code || data?.errorCode || ""
+  )
+    .trim()
+    .toUpperCase();
+  if (explicit) return explicit;
+  const text = `${data?.message ?? ""} ${data?.error ?? ""}`;
+  const match = text.match(/\b(ERR-\d{4})\b/i);
+  return match ? match[1].toUpperCase() : null;
+};
+
+const parseOperationsBalance = (data) => {
+  for (const candidate of [data?.message, data?.balance, data?.data?.balance]) {
+    if (
+      candidate !== undefined &&
+      candidate !== null &&
+      candidate !== "" &&
+      typeof candidate !== "boolean"
+    ) {
+      const parsed = Number(candidate);
+      if (Number.isFinite(parsed)) {
+        return { ok: true, balance: parsed };
+      }
+    }
+  }
+  return { ok: false, error: "Operations wallet returned invalid balance." };
+};
+
+const buildOperationsAdapter = ({
+  baseUrl,
+  internalKey,
+  timeoutMs,
+  retryAttempts = 3,
+  defaultGid = 0,
+  fetchImpl = globalThis.fetch,
+}) => {
+  const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
+  const maxAttempts = Math.max(1, Number(retryAttempts) || 3);
+
+  const callOperations = async (path, payload, { retryOnTransient = false, requireStatusTrue = false } = {}) => {
+    if (!normalizedBaseUrl) {
+      return { ok: false, error: "Operations base URL not configured." };
+    }
+    if (!internalKey) {
+      return { ok: false, error: "Operations internal key not configured." };
+    }
+
+    let lastResult = { ok: false, error: "Operations request failed." };
+
+    for (let attempt = 1; attempt <= (retryOnTransient ? maxAttempts : 1); attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const response = await fetchImpl(`${normalizedBaseUrl}${path}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Internal-Key": internalKey,
+          },
+          body: JSON.stringify(payload || {}),
+          signal: controller.signal,
+        });
+
+        const text = await response.text();
+        let data = null;
+        if (text) {
+          try {
+            data = JSON.parse(text);
+          } catch {
+            data = { message: text };
+          }
+        }
+
+        const code = extractOperationsErrorCode(data);
+        const sessionExpired = SESSION_EXPIRED_CODES.has(code);
+        const isTransientHttp = [502, 503, 504].includes(response.status);
+        const isRetryableCode = RETRYABLE_ERROR_CODES.has(code);
+
+        if (!response.ok || data?.status === false || (requireStatusTrue && data?.status !== true)) {
+          lastResult = {
+            ok: false,
+            error: readMessage(data, `Operations wallet error (${response.status}).`),
+            code,
+            statusCode: response.status,
+            sessionExpired,
+            data,
+          };
+          if (retryOnTransient && (isTransientHttp || isRetryableCode) && attempt < maxAttempts) {
+            await sleep(300 * attempt);
+            continue;
+          }
+          return lastResult;
+        }
+
+        return { ok: true, data };
+      } catch (error) {
+        const isTimeout = error?.name === "AbortError";
+        lastResult = {
+          ok: false,
+          error: isTimeout
+            ? "Operations wallet request timed out."
+            : error?.message || "Operations wallet request failed.",
+          code: isTimeout ? "ERR-0020" : null,
+          sessionExpired: false,
+        };
+        if (retryOnTransient && attempt < maxAttempts) {
+          await sleep(300 * attempt);
+          continue;
+        }
+        return lastResult;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return lastResult;
+  };
+
+  const resolveGid = (adapterConfig) => {
+    const raw = adapterConfig?.gid ?? defaultGid;
+    const numeric = Number(raw);
+    return Number.isFinite(numeric) && numeric > 0 ? numeric : raw || 0;
+  };
+
+  return {
+    enabled: !!normalizedBaseUrl && !!internalKey,
+    mode: "operations",
+    description: "Operations internal wallet service (2051/2052)",
+
+    async getBalance(_userId, adapterConfig = {}) {
+      if (!adapterConfig?.token || !adapterConfig?.partnerCode) {
+        return { ok: false, error: "Operations token and partner_code required." };
+      }
+      const result = await callOperations(
+        "/api/v1/wallet/balance",
+        {
+          token: adapterConfig.token,
+          partner_code: adapterConfig.partnerCode,
+        },
+        { retryOnTransient: true }
+      );
+      if (!result.ok) return result;
+      const balanceResult = parseOperationsBalance(result.data);
+      if (!balanceResult.ok) return balanceResult;
+      return { ok: true, balance: balanceResult.balance, raw: result.data };
+    },
+
+    async placeBet({ userId, transactionId, amount, roundId }, adapterConfig = {}) {
+      if (!adapterConfig?.token || !adapterConfig?.partnerCode) {
+        return { ok: false, error: "Operations token and partner_code required." };
+      }
+      const result = await callOperations(
+        "/api/v1/wallet/credit-transfer",
+        {
+          token: adapterConfig.token,
+          partner_code: adapterConfig.partnerCode,
+          gid: resolveGid(adapterConfig),
+          bet: +Number(amount || 0).toFixed(2),
+          win: 0,
+          game_type: "spin",
+          tranid: String(transactionId),
+          ttype: 1,
+          roundid: String(roundId || ""),
+        },
+        { retryOnTransient: true, requireStatusTrue: true }
+      );
+      if (!result.ok) return result;
+      const balanceResult = parseOperationsBalance(result.data);
+      if (!balanceResult.ok) return balanceResult;
+      return { ok: true, balance: balanceResult.balance, raw: result.data };
+    },
+
+    async settlement({ roundId, settlements }, adapterConfig = {}) {
+      const winners = Array.isArray(settlements)
+        ? settlements.filter((item) => Number(item?.winningAmt) > 0)
+        : [];
+      const balancesByUser = new Map();
+      const errors = [];
+
+      for (const item of winners) {
+        const payload = {
+          ...(adapterConfig.token ? { token: adapterConfig.token } : {}),
+          partner_code: adapterConfig.partnerCode,
+          ...(!adapterConfig.token && (adapterConfig.userId || item.userId)
+            ? { user_id: adapterConfig.userId || item.userId }
+            : {}),
+          gid: resolveGid(adapterConfig),
+          bet: 0,
+          win: +Number(item.winningAmt || 0).toFixed(2),
+          game_type: "spin",
+          tranid: String(item.transactionId),
+          ttype: 1,
+          roundid: String(roundId || ""),
+        };
+
+        const result = await callOperations("/api/v1/wallet/credit-transfer", payload, {
+          retryOnTransient: true,
+          requireStatusTrue: true,
+        });
+        if (!result.ok) {
+          errors.push({
+            userId: item.userId,
+            transactionId: item.transactionId,
+            ...result,
+          });
+          continue;
+        }
+        const balanceResult = parseOperationsBalance(result.data);
+        if (balanceResult.ok) {
+          balancesByUser.set(item.userId, balanceResult.balance);
+        }
+      }
+
+      if (errors.length > 0) {
+        return {
+          ok: false,
+          error: errors[0].error,
+          code: errors[0].code,
+          sessionExpired: errors.some((e) => e.sessionExpired),
+          errors,
+          balancesByUser,
+        };
+      }
+
+      return {
+        ok: true,
+        balancesByUser,
+        raw: { creditedCount: winners.length },
+      };
+    },
+
+    async refund({ userId, transactionId, amount, roundId }, adapterConfig = {}) {
+      const payload = {
+        ...(adapterConfig.token ? { token: adapterConfig.token } : {}),
+        partner_code: adapterConfig.partnerCode,
+        ...(!adapterConfig.token && (adapterConfig.userId || userId)
+          ? { user_id: adapterConfig.userId || userId }
+          : {}),
+        gid: resolveGid(adapterConfig),
+        bet: +Number(amount || 0).toFixed(2),
+        win: 0,
+        game_type: "refund",
+        tranid: String(transactionId),
+        ttype: 2,
+        roundid: String(roundId || ""),
+      };
+
+      const result = await callOperations("/api/v1/wallet/credit-transfer", payload, {
+        retryOnTransient: true,
+        requireStatusTrue: true,
+      });
+      if (!result.ok) return result;
+      const balanceResult = parseOperationsBalance(result.data);
+      return balanceResult.ok
+        ? { ok: true, balance: balanceResult.balance, raw: result.data }
+        : { ok: true, raw: result.data };
+    },
+  };
+};
+
 const buildUnsupportedAdapter = (type) => ({
   enabled: false,
   mode: "disabled",
@@ -140,6 +407,9 @@ const buildUnsupportedAdapter = (type) => ({
     return { ok: false, error: `Unsupported wallet adapter type: ${type}` };
   },
   async settlement() {
+    return { ok: false, error: `Unsupported wallet adapter type: ${type}` };
+  },
+  async refund() {
     return { ok: false, error: `Unsupported wallet adapter type: ${type}` };
   },
 });
@@ -246,6 +516,19 @@ const buildGenericRestAdapter = (adapterConfig) => {
       }
       return { ok: true, raw: { creditedCount: winners.length } };
     },
+    async refund({ roundId, userId, transactionId, amount }) {
+      const endpointConfig = endpoints.refund || endpoints.credit;
+      if (!endpointConfig) {
+        return { ok: true, raw: { skipped: true } };
+      }
+      return sendEndpointRequest(endpointConfig, {
+        roundId,
+        userId,
+        transactionId,
+        winningAmt: amount,
+        amount,
+      });
+    },
   };
 };
 
@@ -348,17 +631,40 @@ const buildLocalWalletAdapter = ({ redis, keyPrefix, startBalance }) => {
       }
       return { ok: true, raw: { creditedCount: winners.length } };
     },
+    async refund({ userId, amount }) {
+      const creditAmt = +Number(amount || 0).toFixed(2);
+      if (!(creditAmt > 0)) return { ok: true, raw: { skipped: true } };
+      if (useRedis()) {
+        await ensureRedisBalance(userId);
+        const nextBal = await redis.incrByFloat(getWalletKey(userId), creditAmt);
+        return { ok: true, balance: +Number(nextBal).toFixed(2) };
+      }
+      const key = String(userId || "demo-player").trim() || "demo-player";
+      const current = ensureMemoryBalance(key);
+      const nextBalance = +(current + creditAmt).toFixed(2);
+      memoryBalances.set(key, nextBalance);
+      return { ok: true, balance: nextBalance };
+    },
   };
 };
 
 export function createExternalWalletClient(options = {}) {
   const cfg = options?.config || options || {};
   const redis = options?.redis || null;
+  const fetchImpl = options?.fetchImpl || globalThis.fetch;
   const keyPrefix = String(cfg.REDIS_KEY_PREFIX || "color-rtp").trim() || "color-rtp";
   const startBalance = Number.isFinite(Number(cfg.DUMMY_WALLET_START))
     ? Number(cfg.DUMMY_WALLET_START)
     : 5000;
   const localAdapter = buildLocalWalletAdapter({ redis, keyPrefix, startBalance });
+  const operationsAdapter = buildOperationsAdapter({
+    baseUrl: cfg.OPERATIONS_BASE_URL,
+    internalKey: cfg.OPERATIONS_INTERNAL_KEY,
+    timeoutMs: cfg.OPERATIONS_TIMEOUT_MS || 8000,
+    retryAttempts: cfg.OPERATIONS_RETRY_ATTEMPTS || 3,
+    defaultGid: cfg.OPERATIONS_DEFAULT_GID || 0,
+    fetchImpl,
+  });
 
   const resolveAdapter = (adapterConfig) => {
     if (!isPlainObject(adapterConfig) || adapterConfig.enabled === false) {
@@ -367,6 +673,9 @@ export function createExternalWalletClient(options = {}) {
     const type = String(adapterConfig.type || "generic-rest").toLowerCase();
     if (type === "local") {
       return localAdapter;
+    }
+    if (type === "operations") {
+      return operationsAdapter;
     }
     if (type !== "generic-rest") {
       return buildUnsupportedAdapter(type);
@@ -390,13 +699,16 @@ export function createExternalWalletClient(options = {}) {
       };
     },
     async getBalance(userId, adapterConfig) {
-      return resolveAdapter(adapterConfig).getBalance(userId);
+      return resolveAdapter(adapterConfig).getBalance(userId, adapterConfig);
     },
     async placeBet(payload, adapterConfig) {
-      return resolveAdapter(adapterConfig).placeBet(payload);
+      return resolveAdapter(adapterConfig).placeBet(payload, adapterConfig);
     },
     async settlement(payload, adapterConfig) {
-      return resolveAdapter(adapterConfig).settlement(payload);
+      return resolveAdapter(adapterConfig).settlement(payload, adapterConfig);
+    },
+    async refund(payload, adapterConfig) {
+      return resolveAdapter(adapterConfig).refund(payload, adapterConfig);
     },
   };
 }
