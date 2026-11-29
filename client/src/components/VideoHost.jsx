@@ -125,6 +125,13 @@ export default function VideoHost({ socket }) {
           dtlsParameters: transportInfo.dtlsParameters,
         });
 
+        recvTransport.on("connectionstatechange", (state) => {
+          console.log("[VideoHost] WebRTC state:", state);
+          if (state === "failed" || state === "disconnected") {
+            setShowPlay(true);
+          }
+        });
+
         recvTransport.on("connect", ({ dtlsParameters }, callback, errback) => {
           streamSocket.emit("connectRecvTransport", { dtlsParameters }, (resp) => {
             if (resp?.connected) callback();

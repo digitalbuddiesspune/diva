@@ -40,11 +40,20 @@ const MAINTAIN_ASPECT = process.env.VMAINTAIN_ASPECT !== "0";
 
 function spawnFFmpeg(args, { label = "ffmpeg" } = {}) {
   const child = spawn("ffmpeg", args, {
-    stdio: ["ignore", "ignore", "ignore"], // discard stdout, capture stderr
+    stdio: ["ignore", "ignore", "pipe"],
   });
-  // child.stderr.on("data", (data) => {
-  //   console.error(`[${label}] ffmpeg error: ${data.toString()}`);
-  // });
+  let stderrTail = "";
+  child.stderr?.on("data", (chunk) => {
+    stderrTail = (stderrTail + chunk.toString()).slice(-1000);
+  });
+  child.on("error", (err) => {
+    console.error(`[${label}] spawn error:`, err?.message || err);
+  });
+  child.once("close", (code, signal) => {
+    if (code && code !== 0 && signal !== "SIGTERM" && signal !== "SIGKILL") {
+      console.error(`[${label}] exited (${code}): ${stderrTail.trim()}`);
+    }
+  });
   return child;
 }
 

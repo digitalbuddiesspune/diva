@@ -33,9 +33,13 @@ export function registerStreamNamespace(io) {
         });
 
         transport.on(
-          "dtlsstatechange",
-          (s) => s === "closed" && transport.close()
+          "icestatechange",
+          (iceState) => console.log(`[stream] ICE state (${socket.id}):`, iceState)
         );
+        transport.on("dtlsstatechange", (dtlsState) => {
+          console.log(`[stream] DTLS state (${socket.id}):`, dtlsState);
+          if (dtlsState === "closed") transport.close();
+        });
       } catch (e) {
         console.error("[stream] createRecvTransport error", e);
         cb({ error: e.message });
@@ -96,6 +100,7 @@ export function registerStreamNamespace(io) {
     socket.on("resume", async (cb) => {
       try {
         await socket.data.videoConsumer?.resume();
+        socket.data.videoConsumer?.requestKeyFrame().catch(() => {});
         cb({ ok: true });
       } catch (e) {
         cb({ ok: false, error: e.message });
