@@ -128,8 +128,9 @@ export async function createWebRtcTransport() {
     enableUdp: true,
     enableTcp: true,
     preferUdp: true,
-    // Allow higher starting bitrate so clients ramp quickly
-    initialAvailableOutgoingBitrate: 6_000_000,
+    initialAvailableOutgoingBitrate: Number(
+      process.env.STREAM_INITIAL_BITRATE || 2_500_000
+    ),
   });
 }
 export function getProducers() {

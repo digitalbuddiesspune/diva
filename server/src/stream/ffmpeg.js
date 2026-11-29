@@ -12,7 +12,7 @@ const V_LOCAL_BASE = Number(process.env.V_LOCAL_BASE || 62000);
 // Local UDP ingest for the encoder (single TS carrying VIDEO only)
 const FEED_HOST = "127.0.0.1";
 const FEED_V_PORT = Number(process.env.FEED_V_PORT || 52100);
-const FEED_FIFO_SIZE = Number(process.env.FEED_FIFO_SIZE || 300_000);
+const FEED_FIFO_SIZE = Number(process.env.FEED_FIFO_SIZE || 2_000_000);
 
 const parseDimension = (value, fallback) => {
   const n = Number(value);
@@ -23,10 +23,10 @@ const parseDimension = (value, fallback) => {
 const SCALE_DISABLED = process.env.VDISABLE_SCALE === "1";
 const TARGET_WIDTH = SCALE_DISABLED
   ? 0
-  : parseDimension(process.env.VWIDTH, 1920);
+  : parseDimension(process.env.VWIDTH, 1280);
 const TARGET_HEIGHT = SCALE_DISABLED
   ? 0
-  : parseDimension(process.env.VHEIGHT, 1080);
+  : parseDimension(process.env.VHEIGHT, 720);
 const MAINTAIN_ASPECT = process.env.VMAINTAIN_ASPECT !== "0";
 
 // Small helper
@@ -181,9 +181,9 @@ export function startEncoder({
     "-pix_fmt",
     "yuv420p",
     "-profile:v",
-    "main",
+    process.env.VPROFILE || "baseline",
     "-preset",
-   process.env.VPRESET || "veryfast",
+    process.env.VPRESET || "superfast",
     "-tune",
     "zerolatency",
     "-g",
@@ -199,12 +199,12 @@ export function startEncoder({
     // Make RTP encoder emit an IDR whenever input has a keyframe (e.g., segment start)
     "-force_key_frames",
     "source",
-     "-b:v",
-    process.env.VBITRATE || "4000k",
+    "-b:v",
+    process.env.VBITRATE || "2000k",
     "-maxrate",
-    process.env.VMAXRATE || process.env.VBITRATE || "4000k",
+    process.env.VMAXRATE || process.env.VBITRATE || "2200k",
     "-bufsize",
-    process.env.VBUFSIZE || "8000k",
+    process.env.VBUFSIZE || "4000k",
     "-muxdelay",
     "0",
     "-muxpreload",
