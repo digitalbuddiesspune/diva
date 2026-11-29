@@ -73,14 +73,20 @@ import { useEffect, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import * as mediasoupClient from "mediasoup-client";
 
-const STREAM_WS = import.meta.env.VITE_STREAM_WS || "http://localhost:3001";
+const FALLBACK_WS = (
+  import.meta.env.VITE_WS ||
+  import.meta.env.VITE_API ||
+  "http://localhost:8000"
+).replace(/\/+$/, "");
+const STREAM_WS = import.meta.env.VITE_STREAM_WS || `${FALLBACK_WS}/stream`;
 
 export default function VideoHost({ socket }) {
   const videoRef = useRef(null);
   const [showPlay, setShowPlay] = useState(false);
 
   useEffect(() => {
-    // let socket;
+    let streamSocket;
+    let cancelled = false;
     let device;
     let recvTransport;
     let videoConsumer;
@@ -89,15 +95,16 @@ export default function VideoHost({ socket }) {
     (async () => {
       try {
         // 0) connect to broadcaster
-        socket = io(STREAM_WS, { transports: ["websocket"] });
+        streamSocket = io(STREAM_WS, { transports: ["websocket"] });
         await new Promise((res, rej) => {
-          socket.on("connect", res);
-          socket.on("connect_error", rej);
+          streamSocket.on("connect", res);
+          streamSocket.on("connect_error", rej);
         });
+        if (cancelled) return;
 
         // 1) router caps
         const routerRtpCapabilities = await new Promise((resolve) => {
-          socket.emit("getRouterRtpCapabilities", resolve);
+          streamSocket.emit("getRouterRtpCapabilities", resolve);
         });
 
         // 2) device
@@ -106,7 +113,7 @@ export default function VideoHost({ socket }) {
 
         // 3) create recv transport (server)
         const transportInfo = await new Promise((resolve) => {
-          socket.emit("createRecvTransport", resolve);
+          streamSocket.emit("createRecvTransport", resolve);
         });
         if (transportInfo?.error) throw new Error(transportInfo.error);
 
@@ -119,15 +126,15 @@ export default function VideoHost({ socket }) {
         });
 
         recvTransport.on("connect", ({ dtlsParameters }, callback, errback) => {
-          socket.emit("connectRecvTransport", { dtlsParameters }, (resp) => {
+          streamSocket.emit("connectRecvTransport", { dtlsParameters }, (resp) => {
             if (resp?.connected) callback();
-            else errback(new Error("connectRecvTransport failed"));
+            else errback(new Error(resp?.error || "connectRecvTransport failed"));
           });
         });
 
         // 5) ask server to create consumers
         const consumeInfo = await new Promise((resolve) => {
-          socket.emit(
+          streamSocket.emit(
             "consume",
             { rtpCapabilities: device.rtpCapabilities },
             resolve
@@ -150,7 +157,7 @@ export default function VideoHost({ socket }) {
         }
 
         // 7) resume server-side consumers first
-        await new Promise((resolve) => socket.emit("resume", resolve));
+        await new Promise((resolve) => streamSocket.emit("resume", resolve));
 
         // 8) try autoplay muted (video only)
         if (videoRef.current) {
@@ -169,10 +176,11 @@ export default function VideoHost({ socket }) {
     })();
 
     return () => {
+      cancelled = true;
       try {
         videoConsumer?.close();
         recvTransport?.close();
-        socket?.disconnect();
+        streamSocket?.disconnect();
       } catch {}
     };
   }, []);

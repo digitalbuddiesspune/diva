@@ -56,6 +56,15 @@ app.use(
   })
 );
 console.log("Stream Bind IP:", process.env.STREAM_BIND_IP);
+console.log("Stream Announced IP:", process.env.STREAM_ANNOUNCED_IP || "(unset)");
+if (
+  process.env.NODE_ENV === "production" &&
+  !String(process.env.STREAM_ANNOUNCED_IP || "").trim()
+) {
+  console.warn(
+    "[stream] STREAM_ANNOUNCED_IP is empty in production; WebRTC ICE will fail across NATs unless set to your public IPv4."
+  );
+}
 
 // Load DB + apply config before importing game modules
 try {
@@ -138,6 +147,15 @@ registerSocketHandlers(io, { playSessionStore, commandClient });
 await initBroadcaster(); // mediasoup + FFmpeg ingest
 registerStreamNamespace(io); // mounts at /stream
 await eventSubscriber.subscribe(applyRemoteGameEvent);
+
+commandClient
+  .execute("get_round", {}, { dedupeKey: `boot-round:${Date.now()}` })
+  .then((res) => {
+    if (res?.round?.phase === "OPEN") {
+      return applyRemoteGameEvent({ event: "round_state", payload: res.round });
+    }
+  })
+  .catch(() => {});
 
 // Boot
 const PORT = config.PORT || 8000;
