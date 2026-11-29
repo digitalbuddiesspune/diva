@@ -35,20 +35,14 @@ import {
 import { shutdownFFmpeg } from "./stream/ffmpeg.js";
 import { registerStreamNamespace } from "./stream/socketHandlers.js";
 
+const corsOptions = {
+  origin: config.CORS_ORIGIN,
+  methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
+};
+
 const app = express();
-app.use(
-  cors({
-    origin: true,
-    credentials: true,
-    allowedHeaders: [
-      "Content-Type",
-      "x-play-token",
-      "x-username",
-      "x-userid",
-      "x-external-userid",
-    ],
-  })
-);
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 app.use(express.json());
 // Enable gzip/deflate compression to reduce payload size
 app.use(
@@ -127,7 +121,12 @@ app.get("/health", (_req, res) => {
 
 // HTTP -> WS server
 const server = http.createServer(app);
-const io = new SocketIOServer(server, { cors: { origin: "*" } });
+const io = new SocketIOServer(server, {
+  cors: {
+    origin: config.CORS_ORIGIN,
+    methods: ["GET", "POST"],
+  },
+});
 
 // Attach io where game loop & round manager can emit
 attachIO(io);

@@ -21,8 +21,20 @@ const parseBoolean = (value, fallback = false) => {
   return fallback;
 };
 
+const parseCorsOrigin = (value) => {
+  if (!value) return "*";
+  const trimmed = String(value).trim();
+  if (!trimmed || trimmed === "*") return "*";
+  const list = trimmed
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return list.length <= 1 ? list[0] || "*" : list;
+};
+
 const config = {
   PORT: parseNumber(process.env.PORT, 8000),
+  CORS_ORIGIN: parseCorsOrigin(process.env.CORS_ORIGIN),
   WORKER_HEALTH_PORT: parseNumber(process.env.WORKER_HEALTH_PORT, 4100),
   MONGODB_URI: process.env.MONGODB_URI || "",
   DEFAULT_CURRENCY: process.env.DEFAULT_CURRENCY || "INR",
