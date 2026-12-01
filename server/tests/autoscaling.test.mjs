@@ -5,6 +5,14 @@ import { createGameCommandClient, createGameCommandWorker } from "../src/service
 import { createExternalWalletClient } from "../src/services/externalWallet.js";
 import { createPlaySessionStore } from "../src/services/playSessionStore.js";
 import { createWorkerLock } from "../src/services/workerLock.js";
+import {
+  addBets,
+  attachRuntime,
+  cleanupRoundTimers,
+  newRound,
+  refundPendingBets,
+  settleRoundWithOutcome,
+} from "../src/game/round.js";
 
 class FakeRedis {
   constructor(shared = { values: new Map(), lists: new Map() }) {
@@ -341,4 +349,128 @@ test("operations session and wallet adapter support 2051 balance, 2052 debit/win
   assert.equal(expiredRes.ok, false);
   assert.equal(expiredRes.code, "ERR-0011");
   assert.equal(expiredRes.sessionExpired, true);
+});
+
+test("round aggregates multiple bets (10+20+30+40=100) into one provider bet & settlement with duplicate protection", async () => {
+  const redis = new FakeRedis();
+  const providerTransfers = [];
+  let balance = 1000;
+
+  const wallet = createExternalWalletClient({
+    config: {
+      OPERATIONS_BASE_URL: "https://operations.dpbossking.com",
+      OPERATIONS_INTERNAL_KEY: "test-internal-key",
+    },
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (url.endsWith("/api/v1/wallet/balance")) {
+        return new Response(JSON.stringify({ status: true, message: balance }), {
+          status: 200,
+        });
+      }
+      providerTransfers.push(body);
+      if (body.game_type === "refund") {
+        balance = +(balance + Number(body.bet || 0)).toFixed(2);
+      } else {
+        balance = +(balance - Number(body.bet || 0) + Number(body.win || 0)).toFixed(2);
+      }
+      return new Response(JSON.stringify({ status: true, message: balance }), {
+        status: 200,
+      });
+    },
+  });
+
+  const store = createPlaySessionStore();
+  const session = await store.createOperationsSession({
+    token: "agg-tok-1",
+    partnerCode: "ALPHA-TEST",
+    gid: "1001",
+    gameCode: "indian-diva",
+    username: "AggPlayer",
+    userId: "u-agg-1",
+    currency: "INR",
+  });
+
+  attachRuntime({
+    config: {
+      REDIS_KEY_PREFIX: "test-agg",
+      DEFAULT_CURRENCY: "INR",
+    },
+    currentGame: "IndianDiva",
+    externalWallet: wallet,
+    redis,
+  });
+
+  try {
+    const round = await newRound();
+    const betsInput = [
+      { type: "top", selection: "red", stake: 10 },
+      { type: "bottom", selection: "red", stake: 20 },
+      { type: "same", selection: null, stake: 30 },
+      { type: "baseTop", selection: null, stake: 40 },
+    ];
+
+    const res = await addBets(round.id, "sock-1", betsInput, { playSession: session });
+    assert.equal(res.ok, true);
+    assert.equal(res.accepted, 4);
+    assert.equal(res.totalStake, 100);
+    assert.equal(res.balance, 900);
+    assert.equal(res.transactions.length, 4);
+    assert.deepEqual(
+      res.transactions.map((t) => t.stake),
+      [10, 20, 30, 40]
+    );
+
+    // Provider must receive ONE aggregated bet transaction of 100 for this round
+    const debits = providerTransfers.filter((t) => t.bet > 0 && t.game_type === "spin");
+    assert.equal(debits.length, 1);
+    assert.equal(debits[0].bet, 100);
+    assert.equal(debits[0].win, 0);
+    assert.equal(debits[0].roundid, round.id);
+    assert.equal(debits[0].tranid, res.aggregatedTransactionId);
+
+    // Duplicate protection: a second bet call in the same round must be rejected
+    const dupRes = await addBets(
+      round.id,
+      "sock-1",
+      [{ type: "top", selection: "blue", stake: 50 }],
+      { playSession: session }
+    );
+    assert.equal(dupRes.ok, false);
+    assert.equal(providerTransfers.filter((t) => t.bet > 0).length, 1);
+
+    // Outcome (red, red) wins all 4 bets -> provider must receive ONE aggregated settlement credit
+    await settleRoundWithOutcome("red", "red", 1);
+    const credits = providerTransfers.filter((t) => t.win > 0 && t.game_type === "spin");
+    assert.equal(credits.length, 1);
+    assert.equal(credits[0].bet, 0);
+    assert.equal(credits[0].roundid, round.id);
+    assert.ok(credits[0].win > 0);
+
+    // Duplicate protection: settling the same round again must not send a second credit
+    await settleRoundWithOutcome("red", "red", 1);
+    assert.equal(providerTransfers.filter((t) => t.win > 0).length, 1);
+
+    // New round: test aggregated refund (single refund of 100)
+    const round2 = await newRound();
+    const res2 = await addBets(
+      round2.id,
+      "sock-1",
+      [
+        { type: "top", selection: "blue", stake: 25 },
+        { type: "bottom", selection: "yellow", stake: 75 },
+      ],
+      { playSession: session }
+    );
+    assert.equal(res2.ok, true);
+    const refundOut = await refundPendingBets("test_abort");
+    assert.equal(refundOut.refundedCount, 1);
+    const refunds = providerTransfers.filter((t) => t.game_type === "refund");
+    assert.equal(refunds.length, 1);
+    assert.equal(refunds[0].bet, 100);
+    assert.equal(refunds[0].ttype, 2);
+    assert.equal(refunds[0].roundid, round2.id);
+  } finally {
+    cleanupRoundTimers();
+  }
 });

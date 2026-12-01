@@ -105,6 +105,7 @@ const boot = async () => {
     controlPlaneClient,
     externalWallet,
     eventPublisher,
+    redis,
   });
 
   const healthServer = createHealthServer();

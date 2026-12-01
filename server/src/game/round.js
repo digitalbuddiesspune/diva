@@ -1,4 +1,5 @@
 // src/game/round.js
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -44,6 +45,68 @@ let runtime = {
   controlPlaneClient: null,
   externalWallet: null,
   eventPublisher: null,
+  redis: null,
+};
+
+const inFlightRoundTransactions = new Set();
+const sentRoundTransactions = new Set();
+const MAX_SENT_TX_CACHE = 5000;
+
+const rememberSentTransaction = (key) => {
+  if (sentRoundTransactions.size >= MAX_SENT_TX_CACHE) {
+    const oldest = sentRoundTransactions.values().next().value;
+    if (oldest) sentRoundTransactions.delete(oldest);
+  }
+  sentRoundTransactions.add(key);
+};
+
+const shortPlayerHash = (playerKey) =>
+  crypto
+    .createHash("sha256")
+    .update(String(playerKey || "player"))
+    .digest("hex")
+    .slice(0, 12);
+
+const buildAggregatedTransactionId = (kind, roundId, playerKey) =>
+  `${kind}-${String(roundId || "").trim()}-${shortPlayerHash(playerKey)}`;
+
+const acquireTransactionSlot = async (kind, roundId, playerKey) => {
+  const txKey = `${kind}:${roundId}:${playerKey}`;
+  if (inFlightRoundTransactions.has(txKey)) {
+    return { acquired: false, reason: "in_flight", txKey };
+  }
+  if (sentRoundTransactions.has(txKey)) {
+    return { acquired: false, reason: "already_sent", txKey };
+  }
+
+  const redis = runtime.redis;
+  const prefix = runtime.config?.REDIS_KEY_PREFIX || "color-rtp";
+  const redisKey = `${prefix}:tx-guard:${txKey}`;
+  let acquiredRedis = false;
+
+  if (redis?.isOpen) {
+    const ok = await redis.set(redisKey, "1", { NX: true, EX: 86400 });
+    if (!ok) {
+      rememberSentTransaction(txKey);
+      return { acquired: false, reason: "already_sent", txKey };
+    }
+    acquiredRedis = true;
+  }
+
+  inFlightRoundTransactions.add(txKey);
+
+  return {
+    acquired: true,
+    txKey,
+    async release(committed) {
+      inFlightRoundTransactions.delete(txKey);
+      if (committed) {
+        rememberSentTransaction(txKey);
+      } else if (acquiredRedis && redis?.isOpen) {
+        await redis.del(redisKey).catch(() => {});
+      }
+    },
+  };
 };
 
 export function attachIO(io) {
@@ -258,31 +321,44 @@ export async function refundPendingBets(reason = "round_aborted") {
   let refundedCount = 0;
 
   for (const [playToken, bets] of entries) {
+    if (!Array.isArray(bets) || bets.length === 0) continue;
+    const playerKey = bets[0]?.externalUserId || playToken;
+    const walletAdapter = bets[0]?.walletAdapter || null;
+    const totalStake = +bets
+      .reduce((sum, bet) => sum + Number(bet.stake || 0), 0)
+      .toFixed(2);
     let latestBalance = null;
-    for (const bet of bets) {
-      if (!walletClient?.isEnabled(bet.walletAdapter)) continue;
-      const refundTranId = `${bet.transactionId}-refund`;
-      try {
-        const res = await walletClient.refund(
-          {
-            userId: bet.externalUserId,
-            transactionId: refundTranId,
-            amount: bet.stake,
-            roundId,
-          },
-          bet.walletAdapter
-        );
-        if (res?.ok) {
-          refundedCount += 1;
-          if (typeof res.balance === "number") {
-            latestBalance = res.balance;
-            setBalance(bet.externalUserId, res.balance);
+
+    if (totalStake > 0 && walletClient?.isEnabled(walletAdapter)) {
+      const refundTranId = buildAggregatedTransactionId("ref", roundId, playerKey);
+      const slot = await acquireTransactionSlot("refund", roundId, playerKey);
+      if (slot.acquired) {
+        let committed = false;
+        try {
+          const res = await walletClient.refund(
+            {
+              userId: playerKey,
+              transactionId: refundTranId,
+              amount: totalStake,
+              roundId,
+            },
+            walletAdapter
+          );
+          if (res?.ok) {
+            committed = true;
+            refundedCount += 1;
+            if (typeof res.balance === "number") {
+              latestBalance = res.balance;
+              setBalance(playerKey, res.balance);
+            }
+          } else {
+            console.error("[round] refund failed", refundTranId, res?.error);
           }
-        } else {
-          console.error("[round] refund failed", refundTranId, res?.error);
+        } catch (err) {
+          console.error("[round] refund error", refundTranId, err?.message || err);
+        } finally {
+          await slot.release(committed);
         }
-      } catch (err) {
-        console.error("[round] refund error", refundTranId, err?.message || err);
       }
     }
 
@@ -344,43 +420,78 @@ export async function settleRoundWithOutcome(top, bottom, number) {
   const walletClient = getWalletClient();
   const occurredAt = new Date().toISOString();
   const walletSettlementGroups = new Map();
+  const settlementSlotsByPlayer = new Map();
   const allResolvedBets = [];
 
-  for (const [, bets] of pendingBets.entries()) {
+  for (const [playToken, bets] of pendingBets.entries()) {
+    if (!Array.isArray(bets) || bets.length === 0) continue;
+    const playerKey = bets[0]?.externalUserId || playToken;
+    const walletAdapter = bets[0]?.walletAdapter || null;
+    let playerTotalPayout = 0;
+
     for (const bet of bets) {
       const resolved = resolveBet(bet, top, bottom);
       allResolvedBets.push({ bet, resolved });
-      const adapterKey = JSON.stringify(bet.walletAdapter || null);
-      const group = walletSettlementGroups.get(adapterKey) || {
-        walletAdapter: bet.walletAdapter || null,
-        settlements: [],
-      };
-      group.settlements.push({
-        userId: bet.externalUserId,
-        transactionId: buildSettlementCreditTransactionId(bet.transactionId),
-        winningAmt: Number(resolved.payout || 0),
-      });
-      walletSettlementGroups.set(adapterKey, group);
+      playerTotalPayout += Number(resolved.payout || 0);
+    }
+
+    playerTotalPayout = +playerTotalPayout.toFixed(2);
+    if (playerTotalPayout > 0 && walletClient?.isEnabled(walletAdapter)) {
+      const settlementTranId = buildAggregatedTransactionId(
+        "win",
+        currentRound.id,
+        playerKey
+      );
+      const slot = await acquireTransactionSlot(
+        "settlement",
+        currentRound.id,
+        playerKey
+      );
+      if (slot.acquired) {
+        const adapterKey = JSON.stringify(walletAdapter || null);
+        const group = walletSettlementGroups.get(adapterKey) || {
+          walletAdapter,
+          settlements: [],
+          slots: [],
+        };
+        group.settlements.push({
+          userId: playerKey,
+          transactionId: settlementTranId,
+          winningAmt: playerTotalPayout,
+        });
+        group.slots.push(slot);
+        walletSettlementGroups.set(adapterKey, group);
+        settlementSlotsByPlayer.set(playerKey, settlementTranId);
+      }
     }
   }
 
   const authoritativeBalancesByUser = new Map();
   for (const group of walletSettlementGroups.values()) {
     if (!walletClient?.isEnabled(group.walletAdapter)) continue;
-    const settlementResult = await walletClient.settlement(
-      { roundId: currentRound.id, settlements: group.settlements },
-      group.walletAdapter
-    );
-    if (settlementResult?.balancesByUser instanceof Map) {
-      for (const [uid, bal] of settlementResult.balancesByUser.entries()) {
-        authoritativeBalancesByUser.set(uid, bal);
-      }
-    }
-    if (!settlementResult.ok) {
-      console.error(
-        "[round:settleRoundWithOutcome] managed settlement failed:",
-        settlementResult.error
+    let committed = false;
+    try {
+      const settlementResult = await walletClient.settlement(
+        { roundId: currentRound.id, settlements: group.settlements },
+        group.walletAdapter
       );
+      if (settlementResult?.balancesByUser instanceof Map) {
+        for (const [uid, bal] of settlementResult.balancesByUser.entries()) {
+          authoritativeBalancesByUser.set(uid, bal);
+        }
+      }
+      if (settlementResult.ok) {
+        committed = true;
+      } else {
+        console.error(
+          "[round:settleRoundWithOutcome] managed settlement failed:",
+          settlementResult.error
+        );
+      }
+    } finally {
+      for (const slot of group.slots || []) {
+        await slot.release(committed);
+      }
     }
   }
 
@@ -388,6 +499,10 @@ export async function settleRoundWithOutcome(top, bottom, number) {
     let totalStake = 0;
     let totalPayout = 0;
     const results = [];
+    const uid = bets[0]?.externalUserId || playToken;
+    const aggregatedSettlementTransactionId =
+      settlementSlotsByPlayer.get(uid) ||
+      buildAggregatedTransactionId("win", currentRound.id, uid);
 
     for (const bet of bets) {
       totalStake += bet.stake;
@@ -407,6 +522,9 @@ export async function settleRoundWithOutcome(top, bottom, number) {
                 outcomeTop: top,
                 outcomeBottom: bottom,
                 outcomeNumber: number,
+                ...(resolved.payout > 0
+                  ? { settlementTransactionId: aggregatedSettlementTransactionId }
+                  : {}),
               },
             }
           );
@@ -424,9 +542,9 @@ export async function settleRoundWithOutcome(top, bottom, number) {
         amounts: { bet: bet.stake, payout: resolved.payout, refund: 0 },
         metadata: {
           transactionId: bet.transactionId,
-          settlementCreditTransactionId: buildSettlementCreditTransactionId(
-            bet.transactionId
-          ),
+          aggregatedTransactionId: bet.aggregatedTransactionId || null,
+          settlementCreditTransactionId:
+            resolved.payout > 0 ? aggregatedSettlementTransactionId : null,
           stake: bet.stake,
           net: +(resolved.payout - bet.stake).toFixed(2),
           type: bet.type,
@@ -437,7 +555,6 @@ export async function settleRoundWithOutcome(top, bottom, number) {
       }).catch(() => null);
     }
 
-    const uid = bets[0]?.externalUserId || playToken;
     let authoritativeBalance = authoritativeBalancesByUser.has(uid)
       ? authoritativeBalancesByUser.get(uid)
       : null;
@@ -454,20 +571,20 @@ export async function settleRoundWithOutcome(top, bottom, number) {
           .filter((bet) => Number(resolveBet(bet, top, bottom).payout || 0) > 0)
           .map((bet) => ({
             betTransactionId: bet.transactionId,
-            settlementCreditTransactionId: buildSettlementCreditTransactionId(
-              bet.transactionId
-            ),
+            aggregatedTransactionId: bet.aggregatedTransactionId || null,
+            settlementCreditTransactionId: aggregatedSettlementTransactionId,
           }));
         if (isDBConnected()) {
           await WalletHistory.create({
             balance,
-            amount: totalPayout,
-            lastBalance: balance - totalPayout,
+            amount: +totalPayout.toFixed(2),
+            lastBalance: +(balance - totalPayout).toFixed(2),
             userId: uid,
             name: bets[0]?.userName || undefined,
             transactionId:
-              settlementCreditTransactions[0]?.settlementCreditTransactionId ||
-              `${currentRound.id}-settlement-${uid}-${Date.now()}`,
+              totalPayout > 0
+                ? aggregatedSettlementTransactionId
+                : `${currentRound.id}-settlement-${shortPlayerHash(uid)}`,
             gameName: getCurrentGameName(),
             settlementId: currentRound.id,
             providerName: "Color RTP Game",
@@ -477,9 +594,13 @@ export async function settleRoundWithOutcome(top, bottom, number) {
             type: "game",
             pattern: null,
             description: {
-              note: "Bet settled",
+              note: "Aggregated round bet settled",
               roundId: currentRound.id,
+              aggregatedSettlementTransactionId:
+                totalPayout > 0 ? aggregatedSettlementTransactionId : null,
               outcome: { top, bottom, number },
+              totalStake: +totalStake.toFixed(2),
+              totalPayout: +totalPayout.toFixed(2),
               settlementCreditTransactions,
             },
           });
@@ -659,181 +780,211 @@ export async function addBets(
       return { ok: false, error: "Managed wallet adapter unavailable." };
     }
 
-    const normalized = [];
-    let running = pendingBets.get(playSession.playToken)?.length || 0;
-
-    for (const bet of bets) {
-      const { type, selection, stake } = bet || {};
-      if (!allowedTypes.has(type)) {
-        return { ok: false, error: `Unknown bet type '${type}'` };
-      }
-
-      const amount = Number(stake);
-      if (!(amount > 0)) return { ok: false, error: "Stake must be > 0" };
-      if (amount > 1_000_000) {
-        return { ok: false, error: "Stake too large (>1000000)." };
-      }
-
-      if (["pair", "top", "bottom"].includes(type) && !COLORSParam.includes(selection)) {
-        return { ok: false, error: `Invalid color '${selection}'` };
-      }
-      if (type === "number") {
-        const number = Number(selection);
-        if (!Number.isInteger(number) || number < 1 || number > 36) {
-          return { ok: false, error: `Invalid number '${selection}'` };
-        }
-      }
-
-      running += 1;
-      if (running > 200) {
-        return { ok: false, error: "Too many bets this round." };
-      }
-
-      normalized.push({
-        transactionId: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-        playToken: playSession.playToken,
-        userId: playSession.username,
-        externalUserId: playSession.externalUserId,
-        userName: playSession.username,
-        integrationId: playSession.integrationId || null,
-        currency: playSession.currency || getDefaultCurrency(),
-        walletAdapter: playSession.walletAdapter || null,
-        type,
-        selection: selection ?? null,
-        stake: +amount.toFixed(2),
-      });
+    const playerKey = playSession.externalUserId || playSession.playToken;
+    const hasExistingRoundBet = Array.from(pendingBets.entries()).some(
+      ([token, list]) =>
+        token === playSession.playToken ||
+        (Array.isArray(list) && list.some((b) => b.externalUserId === playerKey))
+    );
+    if (hasExistingRoundBet) {
+      return { ok: false, error: "Bets already placed for this round." };
     }
 
-    const accepted = [];
-    let latestBalance = null;
-    for (const bet of normalized) {
+    const slot = await acquireTransactionSlot("bet", roundId, playerKey);
+    if (!slot.acquired) {
+      return {
+        ok: false,
+        error:
+          slot.reason === "in_flight"
+            ? "Bet transaction already in progress for this round."
+            : "Bets already placed for this round.",
+      };
+    }
+
+    let committed = false;
+    try {
+      const aggregatedTransactionId = buildAggregatedTransactionId(
+        "bet",
+        roundId,
+        playerKey
+      );
+      const normalized = [];
+      let running = 0;
+
+      for (const bet of bets) {
+        const { type, selection, stake } = bet || {};
+        if (!allowedTypes.has(type)) {
+          return { ok: false, error: `Unknown bet type '${type}'` };
+        }
+
+        const amount = Number(stake);
+        if (!(amount > 0)) return { ok: false, error: "Stake must be > 0" };
+        if (amount > 1_000_000) {
+          return { ok: false, error: "Stake too large (>1000000)." };
+        }
+
+        if (["pair", "top", "bottom"].includes(type) && !COLORSParam.includes(selection)) {
+          return { ok: false, error: `Invalid color '${selection}'` };
+        }
+        if (type === "number") {
+          const number = Number(selection);
+          if (!Number.isInteger(number) || number < 1 || number > 36) {
+            return { ok: false, error: `Invalid number '${selection}'` };
+          }
+        }
+
+        running += 1;
+        if (running > 200) {
+          return { ok: false, error: "Too many bets this round." };
+        }
+
+        normalized.push({
+          transactionId: `${aggregatedTransactionId}-${running}`,
+          aggregatedTransactionId,
+          playToken: playSession.playToken,
+          userId: playSession.username,
+          externalUserId: playSession.externalUserId,
+          userName: playSession.username,
+          integrationId: playSession.integrationId || null,
+          currency: playSession.currency || getDefaultCurrency(),
+          walletAdapter: playSession.walletAdapter || null,
+          type,
+          selection: selection ?? null,
+          stake: +amount.toFixed(2),
+        });
+      }
+
+      const totalStake = +normalized
+        .reduce((sum, bet) => sum + bet.stake, 0)
+        .toFixed(2);
+      if (!(totalStake > 0)) {
+        return { ok: false, error: "Total stake must be > 0." };
+      }
+
       const response = await getWalletClient().placeBet(
         {
-          userId: bet.externalUserId,
-          transactionId: bet.transactionId,
-          amount: bet.stake,
+          userId: playerKey,
+          transactionId: aggregatedTransactionId,
+          amount: totalStake,
           gameName: getCurrentGameName(),
           roundId,
-          rate: +multiplierForBetType(bet.type).toFixed(3),
+          rate: 1,
         },
-        bet.walletAdapter
+        playSession.walletAdapter
       );
 
       if (!response?.ok) {
-        for (const prevBet of accepted) {
-          const refundRes = await getWalletClient()
-            .refund(
-              {
-                userId: prevBet.externalUserId,
-                transactionId: `${prevBet.transactionId}-refund`,
-                amount: prevBet.stake,
-                roundId,
-              },
-              prevBet.walletAdapter
-            )
-            .catch(() => null);
-          if (typeof refundRes?.balance === "number") {
-            latestBalance = refundRes.balance;
-            setBalance(prevBet.externalUserId, refundRes.balance);
-          }
-        }
         return {
           ok: false,
           error: response?.error || "Managed wallet placeBet failed.",
           code: response?.code || null,
           sessionExpired: !!response?.sessionExpired,
-          ...(typeof latestBalance === "number" ? { balance: latestBalance } : {}),
           accepted: 0,
           transactions: [],
         };
       }
 
-      if (typeof response.balance === "number") {
-        latestBalance = response.balance;
-        setBalance(bet.externalUserId, response.balance);
+      committed = true;
+
+      const latestBalance =
+        typeof response.balance === "number" ? response.balance : null;
+      if (latestBalance !== null) {
+        setBalance(playerKey, latestBalance);
       }
 
+      pendingBets.set(playSession.playToken, normalized);
+
       if (isDBConnected()) {
-        await Bet.create({
-          game: getCurrentGameName(),
-          roundId,
-          socketId,
-          userId: bet.externalUserId,
-          userName: bet.userName,
-          transactionId: bet.transactionId,
-          type: bet.type,
-          selection: bet.selection,
-          stake: bet.stake,
-        }).catch(() => {});
+        for (const bet of normalized) {
+          await Bet.create({
+            game: getCurrentGameName(),
+            roundId,
+            socketId,
+            userId: bet.externalUserId,
+            userName: bet.userName,
+            transactionId: bet.transactionId,
+            aggregatedTransactionId,
+            type: bet.type,
+            selection: bet.selection,
+            stake: bet.stake,
+          }).catch(() => {});
+        }
 
         const balance =
-          typeof response.balance === "number"
-            ? response.balance
-            : getBalance(bet.externalUserId);
+          latestBalance !== null ? latestBalance : getBalance(playerKey);
         const lastBalance =
-          typeof response.balance === "number"
-            ? response.balance + bet.stake
-            : getBalance(bet.externalUserId);
+          latestBalance !== null ? +(latestBalance + totalStake).toFixed(2) : balance;
         await WalletHistory.create({
           balance,
-          amount: bet.stake,
+          amount: totalStake,
           lastBalance,
-          userId: bet.externalUserId,
-          name: bet.userName || undefined,
-          transactionId: bet.transactionId,
+          userId: playerKey,
+          name: playSession.username || undefined,
+          transactionId: aggregatedTransactionId,
           gameName: getCurrentGameName(),
-          settlementId: bet.transactionId,
+          settlementId: roundId,
           providerName: "Color RTP Game",
           transactionType: "DR",
           clientName: "FAIRBETS",
           action: "Place Bet",
           type: "game",
-          pattern: `${bet.type}${bet.selection != null ? `:${bet.selection}` : ""}`,
+          pattern: normalized
+            .map((b) => `${b.type}${b.selection != null ? `:${b.selection}` : ""}`)
+            .join(","),
           description: {
-            note: "Bet placed",
+            note: "Aggregated round bet placed",
             roundId,
-            type: bet.type,
-            selection: bet.selection,
-            stake: bet.stake,
+            aggregatedTransactionId,
+            totalStake,
+            betCount: normalized.length,
+            bets: normalized.map((b) => ({
+              transactionId: b.transactionId,
+              type: b.type,
+              selection: b.selection,
+              stake: b.stake,
+            })),
           },
         }).catch(() => {});
       }
 
-      await pushRevenueEvent({
-        eventType: "bet_placed",
-        idempotencyKey: `bet_placed:${bet.transactionId}`,
-        integrationId: bet.integrationId || null,
-        externalPlayerId: bet.externalUserId,
-        roundId,
-        currency: bet.currency || getDefaultCurrency(),
-        occurredAt: new Date().toISOString(),
-        amounts: { bet: 0, payout: 0, refund: 0 },
-        metadata: {
-          transactionId: bet.transactionId,
-          stake: bet.stake,
-          selection: bet.selection,
-          type: bet.type,
-          rate: +multiplierForBetType(bet.type).toFixed(3),
-        },
-      }).catch(() => null);
+      for (const bet of normalized) {
+        await pushRevenueEvent({
+          eventType: "bet_placed",
+          idempotencyKey: `bet_placed:${bet.transactionId}`,
+          integrationId: bet.integrationId || null,
+          externalPlayerId: bet.externalUserId,
+          roundId,
+          currency: bet.currency || getDefaultCurrency(),
+          occurredAt: new Date().toISOString(),
+          amounts: { bet: 0, payout: 0, refund: 0 },
+          metadata: {
+            transactionId: bet.transactionId,
+            aggregatedTransactionId,
+            stake: bet.stake,
+            selection: bet.selection,
+            type: bet.type,
+            rate: +multiplierForBetType(bet.type).toFixed(3),
+          },
+        }).catch(() => null);
+      }
 
-      accepted.push(bet);
+      return {
+        ok: true,
+        accepted: normalized.length,
+        aggregatedTransactionId,
+        totalStake,
+        ...(latestBalance !== null ? { balance: latestBalance } : {}),
+        transactions: normalized.map((item) => ({
+          transactionId: item.transactionId,
+          aggregatedTransactionId,
+          type: item.type,
+          selection: item.selection,
+          stake: item.stake,
+        })),
+      };
+    } finally {
+      await slot.release(committed);
     }
-
-    const prev = pendingBets.get(playSession.playToken) || [];
-    pendingBets.set(playSession.playToken, prev.concat(accepted));
-
-    return {
-      ok: true,
-      accepted: accepted.length,
-      ...(typeof latestBalance === "number" ? { balance: latestBalance } : {}),
-      transactions: accepted.map((item) => ({
-        transactionId: item.transactionId,
-        type: item.type,
-        selection: item.selection,
-        stake: item.stake,
-      })),
-    };
   } catch (error) {
     console.error(error);
     return { ok: false, error: "Internal error." };

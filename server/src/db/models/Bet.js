@@ -9,6 +9,8 @@ const BetSchema = new mongoose.Schema(
     userId: { type: String, index: true },
     userName: { type: String },
     transactionId: { type: String, index: true, unique: true },
+    aggregatedTransactionId: { type: String, index: true },
+    settlementTransactionId: { type: String, index: true },
     type: { type: String, required: true },
     selection: { type: mongoose.Schema.Types.Mixed, default: null },
     stake: { type: Number, required: true },

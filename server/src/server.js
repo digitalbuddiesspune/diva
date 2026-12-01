@@ -108,6 +108,7 @@ attachRuntime({
   playSessionStore,
   controlPlaneClient,
   externalWallet,
+  redis,
 });
 
 // HTTP routes
