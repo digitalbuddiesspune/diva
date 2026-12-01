@@ -1,12 +1,11 @@
 import VideoHost from "./VideoHost";
 import OutcomePill from "./OutcomePill";
 import CountdownCircle from "./CountdownCircle";
-import GameSwitcher from "./GameSwitcher";
 import WalletPill from "./WalletPill";
 import { summarizeBetsAgainstOutcome } from "../utils/resolveBet";
 import { exitGame, getCurrencySymbol } from "../utils/helpers";
 // import { useBackgroundAudio } from "../hooks/useBackgroundAudio";
-import { Home, Volume2, VolumeX } from "lucide-react"; // or any icon lib
+import { History, Home, Volume2, VolumeX } from "lucide-react"; // or any icon lib
 import { useBackgroundAudio } from "../hooks/useBackgroundAudio";
 import { useEffect, useState } from "react";
 
@@ -26,9 +25,7 @@ export default function VideoSection({
   currency = "INR",
   username = "",
   closeUrl = "",
-  // callbacks from parent (App) to control betting panel state
-  onGameSwitcherOpen,
-  onGameSwitcherClose,
+  onOpenHistory,
 }) {
   const outcomeTop = headlineOutcome?.outcome?.top;
   const outcomeBottom = headlineOutcome?.outcome?.bottom;
@@ -110,19 +107,29 @@ export default function VideoSection({
               <Home className="w-5 h-5 text-white" />
             </button>
           )}
+          {onOpenHistory && (
+            <button
+              onClick={onOpenHistory}
+              className={`absolute ${
+                closeUrl ? "top-[10.1rem]" : "top-[7.2rem]"
+              } left-[1.2rem] p-2 rounded-full bg-black/40 hover:bg-black/60 transition`}
+              title="Bet History"
+            >
+              <History className="w-5 h-5 text-white" />
+            </button>
+          )}
           {/* <button
         onClick={toggle}
         className="mt-2 p-2 rounded-full bg-black/40 hover:bg-black/60"
       >
         {playing ? "🔊" : "🔇"}
       </button> */}
-          {/* Game switcher and placed amount (right side) */}
-          <GameSwitcher
-            hasPlacedThisRound={hasPlacedThisRound}
-            placedTotalThisRound={placedTotalThisRound}
-            onOpen={onGameSwitcherOpen}
-            onClose={onGameSwitcherClose}
-          />
+          {hasPlacedThisRound && (
+            <div className="absolute right-3 top-[1.5rem] px-3 py-1 rounded-md text-xs font-bold bg-white/90 text-[#0b1220] shadow">
+              Placed: {getCurrencySymbol(currency)}
+              {Number(placedTotalThisRound || 0).toLocaleString()}
+            </div>
+          )}
 
           {typeof wallet === "number" && (
             <WalletPill

@@ -4,6 +4,7 @@ import { io } from "socket.io-client";
 import VideoSection from "./components/VideoSection";
 import BettingPanel from "./components/BettingPanel";
 import StatsOverlay from "./components/StatsOverlay";
+import HistoryOverlay from "./components/HistoryOverlay";
 
 import { exitGame, toServerBet } from "./utils/helpers";
 import { useToast } from "./components/ToastProvider";
@@ -115,6 +116,7 @@ export default function App() {
   const [stats, setStats] = useState(null);
   const [history, setHistory] = useState([]);
   const [statsOpen, setStatsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedChip, setSelectedChip] = useState(100);
   const [placements, setPlacements] = useState([]);
   const [chipTrayOpen, setChipTrayOpen] = useState(true);
@@ -570,12 +572,11 @@ export default function App() {
         payouts={cfg?.payouts}
         wallet={wallet}
         betPlacedJustNow={betPlacedJustNow}
-        onGameSwitcherOpen={() => setCollapsed(true)}
-        onGameSwitcherClose={() => setCollapsed(false)}
         currency={currency}
         username={username}
         externalUserId={externalUserId}
         closeUrl={closeUrl}
+        onOpenHistory={() => setHistoryOpen(true)}
       />
 
       <BettingPanel
@@ -610,6 +611,14 @@ export default function App() {
         history={history}
         statsOpen={statsOpen}
         setStatsOpen={setStatsOpen}
+      />
+
+      <HistoryOverlay
+        apiBase={API}
+        playToken={playToken}
+        currency={currency}
+        historyOpen={historyOpen}
+        setHistoryOpen={setHistoryOpen}
       />
     </div>
   );

@@ -5,6 +5,7 @@ import { createGameCommandClient, createGameCommandWorker } from "../src/service
 import { createExternalWalletClient } from "../src/services/externalWallet.js";
 import { createPlaySessionStore } from "../src/services/playSessionStore.js";
 import { createWorkerLock } from "../src/services/workerLock.js";
+import { groupBetsByRound } from "../src/services/betHistory.js";
 import {
   addBets,
   attachRuntime,
@@ -473,4 +474,79 @@ test("round aggregates multiple bets (10+20+30+40=100) into one provider bet & s
   } finally {
     cleanupRoundTimers();
   }
+});
+
+test("groupBetsByRound groups bets by roundId with totals, status, outcome, and individual breakdown", () => {
+  const rounds = [
+    {
+      roundId: "rnd-100",
+      game: "IndianDiva",
+      phase: "SETTLED",
+      outcome: { top: "red", bottom: "blue", number: 3 },
+    },
+    {
+      roundId: "rnd-101",
+      game: "IndianDiva",
+      phase: "OPEN",
+    },
+  ];
+  const bets = [
+    {
+      roundId: "rnd-100",
+      transactionId: "bet-rnd-100-1",
+      aggregatedTransactionId: "bet-rnd-100-abc",
+      settlementTransactionId: "win-rnd-100-abc",
+      type: "top",
+      selection: "red",
+      stake: 10,
+      win: true,
+      payout: 58.2,
+      net: 48.2,
+      createdAt: "2026-12-01T10:00:01.000Z",
+    },
+    {
+      roundId: "rnd-100",
+      transactionId: "bet-rnd-100-2",
+      aggregatedTransactionId: "bet-rnd-100-abc",
+      settlementTransactionId: "win-rnd-100-abc",
+      type: "bottom",
+      selection: "yellow",
+      stake: 40,
+      win: false,
+      payout: 0,
+      net: -40,
+      createdAt: "2026-12-01T10:00:02.000Z",
+    },
+    {
+      roundId: "rnd-101",
+      transactionId: "bet-rnd-101-1",
+      aggregatedTransactionId: "bet-rnd-101-abc",
+      type: "big",
+      selection: null,
+      stake: 50,
+      createdAt: "2026-12-01T10:01:00.000Z",
+    },
+  ];
+
+  const grouped = groupBetsByRound({
+    bets,
+    rounds,
+    orderedRoundIds: ["rnd-101", "rnd-100"],
+  });
+
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].roundId, "rnd-101");
+  assert.equal(grouped[0].status, "PENDING");
+  assert.equal(grouped[0].totalStake, 50);
+  assert.equal(grouped[0].bets.length, 1);
+
+  assert.equal(grouped[1].roundId, "rnd-100");
+  assert.equal(grouped[1].status, "WON");
+  assert.equal(grouped[1].totalStake, 50);
+  assert.equal(grouped[1].totalPayout, 58.2);
+  assert.equal(grouped[1].totalNet, 8.2);
+  assert.equal(grouped[1].betCount, 2);
+  assert.equal(grouped[1].aggregatedTransactionId, "bet-rnd-100-abc");
+  assert.deepEqual(grouped[1].outcome, { top: "red", bottom: "blue", number: 3 });
+  assert.equal(grouped[1].bets.length, 2);
 });

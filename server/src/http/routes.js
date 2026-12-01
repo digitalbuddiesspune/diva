@@ -1,4 +1,8 @@
 import { getActiveGameConfig } from "../db/models/GameConfig.js";
+import { Bet } from "../db/models/Bet.js";
+import { Round } from "../db/models/Round.js";
+import { isDBConnected } from "../db/connection.js";
+import { groupBetsByRound } from "../services/betHistory.js";
 
 const readPlayToken = (req) => {
   const headerValue = req.headers["x-play-token"];
@@ -352,5 +356,94 @@ export function registerRoutes(
       balance: walletResult.balance,
       currency: identity.playSession.currency || config.DEFAULT_CURRENCY,
     });
+  });
+
+  app.get("/bets/history", async (req, res) => {
+    const identity = await resolveIdentity(req, playSessionStore);
+    if (identity.error) {
+      return res.status(401).json({ error: identity.error });
+    }
+
+    const page = Math.max(1, Number.parseInt(req.query?.page || "1", 10) || 1);
+    const limit = Math.min(
+      50,
+      Math.max(1, Number.parseInt(req.query?.limit || "20", 10) || 20)
+    );
+    const roundIdFilter = String(req.query?.roundId || "").trim();
+
+    if (!isDBConnected()) {
+      return res.json({
+        rounds: [],
+        page,
+        limit,
+        totalRounds: 0,
+        hasMore: false,
+      });
+    }
+
+    try {
+      const match = {
+        userId: identity.externalUserId,
+        ...(roundIdFilter ? { roundId: roundIdFilter } : {}),
+      };
+
+      const skip = (page - 1) * limit;
+      const [roundPageRows, totalCountRows] = await Promise.all([
+        Bet.aggregate([
+          { $match: match },
+          { $group: { _id: "$roundId", latestAt: { $max: "$createdAt" } } },
+          { $sort: { latestAt: -1 } },
+          { $skip: skip },
+          { $limit: limit },
+        ]),
+        Bet.aggregate([
+          { $match: match },
+          { $group: { _id: "$roundId" } },
+          { $count: "total" },
+        ]),
+      ]);
+
+      const orderedRoundIds = roundPageRows
+        .map((row) => String(row?._id || "").trim())
+        .filter(Boolean);
+      const totalRounds = Number(totalCountRows?.[0]?.total || 0);
+
+      if (orderedRoundIds.length === 0) {
+        return res.json({
+          rounds: [],
+          page,
+          limit,
+          totalRounds,
+          hasMore: false,
+        });
+      }
+
+      const [bets, rounds] = await Promise.all([
+        Bet.find({
+          userId: identity.externalUserId,
+          roundId: { $in: orderedRoundIds },
+        })
+          .sort({ createdAt: 1 })
+          .lean(),
+        Round.find({ roundId: { $in: orderedRoundIds } }).lean(),
+      ]);
+
+      const groupedRounds = groupBetsByRound({
+        bets,
+        rounds,
+        orderedRoundIds,
+      });
+
+      return res.json({
+        rounds: groupedRounds,
+        page,
+        limit,
+        totalRounds,
+        hasMore: skip + orderedRoundIds.length < totalRounds,
+      });
+    } catch (err) {
+      console.error("[/bets/history] failed:", err?.message || err);
+      return res.status(500).json({ error: "Failed to load bet history." });
+    }
   });
 }
